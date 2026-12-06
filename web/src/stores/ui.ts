@@ -28,6 +28,17 @@ function getStoredSidebarWidth(): number {
   return 240
 }
 
+function getStoredFolderExpansions(): Record<string, string[]> {
+  try {
+    const value = JSON.parse(localStorage.getItem('expandedFolderIDs') || '{}')
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+    return Object.fromEntries(Object.entries(value).filter(([type, ids]) =>
+      ['skill', 'mdconfig', 'config', 'prompt', 'preset'].includes(type) &&
+      Array.isArray(ids) && ids.every((id) => typeof id === 'string')
+    )) as Record<string, string[]>
+  } catch { return {} }
+}
+
 /** UI状态管理 */
 export const useUiStore = defineStore('ui', () => {
   // 当前资源类型
@@ -38,6 +49,16 @@ export const useUiStore = defineStore('ui', () => {
   const theme = ref<Theme>(getInitialTheme())
   // 侧边栏宽度
   const sidebarWidth = ref<number>(getStoredSidebarWidth())
+  // 缺省空集合：新文件夹一律折叠，仅点击时修改持久化状态。
+  const expandedFolderIDs = ref(getStoredFolderExpansions())
+  function isFolderExpanded(type: string, id: string): boolean {
+    return expandedFolderIDs.value[type]?.includes(id) ?? false
+  }
+  function toggleFolder(type: string, id: string) {
+    const ids = expandedFolderIDs.value[type] || []
+    expandedFolderIDs.value[type] = ids.includes(id) ? ids.filter((item) => item !== id) : [...ids, id]
+    try { localStorage.setItem('expandedFolderIDs', JSON.stringify(expandedFolderIDs.value)) } catch { /* 无法持久化时保留本次会话状态 */ }
+  }
 
   /** 设置资源类型 */
   function setType(type: ResourceType) {
@@ -79,6 +100,8 @@ export const useUiStore = defineStore('ui', () => {
     viewMode,
     theme,
     sidebarWidth,
+    isFolderExpanded,
+    toggleFolder,
     setType,
     setViewMode,
     toggleTheme,

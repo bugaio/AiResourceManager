@@ -41,6 +41,37 @@ func (repo *ResourceRepo) InsertResource(r *model.Resource) error {
 	return nil
 }
 
+// validateCopySource 在提交前重验来源，防止准备文件期间资源被删除或改归属。
+func validateCopySource(tx *sql.Tx, source *model.Resource, owner *string) error {
+	var typ, name, path string
+	var actualOwner sql.NullString
+	if err := tx.QueryRow(`SELECT type, name, path, owner_preset_id FROM resource WHERE id = ?`, source.ID).
+		Scan(&typ, &name, &path, &actualOwner); err != nil {
+		return fmt.Errorf("来源资源已失效 %s: %w", source.ID, err)
+	}
+	if typ != source.Type || name != source.Name || path != source.Path || (owner == nil && actualOwner.Valid) || (owner != nil && (!actualOwner.Valid || actualOwner.String != *owner)) {
+		return fmt.Errorf("来源资源类型、名称、路径或归属已改变: %s", source.Name)
+	}
+	return nil
+}
+
+func insertCopiedResources(tx *sql.Tx, resources []*model.Resource) error {
+	for _, r := range resources {
+		var count int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM resource WHERE type = ? AND name = ? AND owner_preset_id IS ?`, r.Type, r.Name, r.OwnerPresetID).Scan(&count); err != nil {
+			return err
+		}
+		if count > 0 {
+			return model.NewBizError(model.ErrResourceExists, "同类型下资源名称已存在: "+r.Name)
+		}
+		if _, err := tx.Exec(`INSERT INTO resource (id, name, type, path, description, metadata, created_at, updated_at, owner_preset_id)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, r.ID, r.Name, r.Type, r.Path, r.Description, r.Metadata, r.CreatedAt, r.UpdatedAt, r.OwnerPresetID); err != nil {
+			return fmt.Errorf("插入资源副本失败: %w", err)
+		}
+	}
+	return nil
+}
+
 // GetResourceByID 根据 ID 查询资源
 // 参数 id: 资源 UUID
 // 返回: 资源实体指针和错误信息
@@ -62,18 +93,25 @@ func (repo *ResourceRepo) GetResourceByID(id string) (*model.Resource, error) {
 	return r, nil
 }
 
-// CheckNameExists 检查同类型下资源名称是否已存在
+// CheckNameExists 检查同一归属、同类型下资源名称是否已存在
 // 参数 resourceType: 资源类型
 // 参数 name: 资源名称
 // 参数 excludeID: 排除的资源 ID（更新时排除自身）
+// 参数 ownerPresetID: nil 表示全局资源，非 nil 表示指定 preset 的私有资源
 // 返回: 是否存在、错误信息
-func (repo *ResourceRepo) CheckNameExists(resourceType, name, excludeID string) (bool, error) {
+func (repo *ResourceRepo) CheckNameExists(resourceType, name, excludeID string, ownerPresetID *string) (bool, error) {
 	repo.db.RLock()
 	defer repo.db.RUnlock()
 
 	var count int
 	query := `SELECT COUNT(*) FROM resource WHERE type = ? AND name = ?`
 	args := []interface{}{resourceType, name}
+	if ownerPresetID == nil {
+		query += ` AND owner_preset_id IS NULL`
+	} else {
+		query += ` AND owner_preset_id = ?`
+		args = append(args, *ownerPresetID)
+	}
 	if excludeID != "" {
 		query += ` AND id != ?`
 		args = append(args, excludeID)

@@ -22,14 +22,14 @@ import (
 
 // DeployService 部署管理业务服务
 type DeployService struct {
-	deployRepo   *repo.DeployRepo
-	resourceRepo *repo.ResourceRepo
-	aliasRepo    *repo.AliasRepo
-	groupRepo    *repo.GroupRepo
-	presetRepo   *repo.PresetRepo
+	deployRepo    *repo.DeployRepo
+	resourceRepo  *repo.ResourceRepo
+	aliasRepo     *repo.AliasRepo
+	groupRepo     *repo.GroupRepo
+	presetRepo    *repo.PresetRepo
 	pathGroupRepo *repo.PathGroupRepo
-	hub          *Hub
-	baseDir      string // ~/.aiManager
+	hub           *Hub
+	baseDir       string // ~/.aiManager
 }
 
 // NewDeployService 创建部署服务实例
@@ -145,7 +145,9 @@ func (s *DeployService) Deploy(req *model.DeployRequest) (*model.Deployment, err
 
 		// force 模式下，清理该资源在同一目标路径的旧部署记录
 		if req.Force {
-			s.cleanOldDeploymentItems(res.ID, targetPath)
+			if err := s.cleanOldDeploymentItems(res.ID, targetPath); err != nil {
+				return nil, model.NewBizError(model.ErrSystemDB, fmt.Sprintf("清理旧部署范围失败: %v", err))
+			}
 		}
 
 		switch res.Type {
@@ -268,21 +270,23 @@ func (s *DeployService) Undeploy(deploymentID string) error {
 		return model.NewBizError(model.ErrSystemDB, err.Error())
 	}
 
-	// 逐项撤销
+	// 与单项撤销共用资源类型判定及错误处理；同一资源的多个明细只相减一次。
+	seen := make(map[string]bool)
 	for _, item := range items {
-		if deployment.DeployType == "merge" {
-			s.removeMergeResource(deployment.TargetPath, item.ResourceID)
-		} else {
-			if _, e := os.Lstat(item.LinkPath); e == nil {
-				os.Remove(item.LinkPath)
-			}
+		if seen[item.ResourceID] {
+			continue
+		}
+		seen[item.ResourceID] = true
+		if err := s.UndeployResourceFromTarget(item.ResourceID, deploymentID, deployment.TargetPath, deployment.DeployType); err != nil {
+			return model.NewBizError(model.ErrResourceFileIO, err.Error())
 		}
 	}
 
-	// 更新 _meta.json
-	s.removeFromMetaJSON(deployment.TargetPath, deploymentID)
+	if err := s.removeFromMetaJSON(deployment.TargetPath, deploymentID); err != nil {
+		return model.NewBizError(model.ErrResourceFileIO, err.Error())
+	}
 
-	// 删除数据库记录
+	// 显式撤销必须结束空跟踪订阅；非跟踪部署可能已被单项撤销删除，此操作幂等。
 	if err := s.deployRepo.DeleteDeployment(deploymentID); err != nil {
 		return model.NewBizError(model.ErrSystemDB, err.Error())
 	}
@@ -350,7 +354,7 @@ func (s *DeployService) UndeployAtPaths(paths []string) (int, error) {
 // 说明: deployment 表本身无 type 字段（skill 与 agent 的 deploy_type 同为 symlink，
 //
 //	无法区分），故按 deployment_item 关联资源的实际 type 过滤。
-//	过滤后无 item 的 deployment 跳过，无 deployment 的目标路径不返回。
+//	实际为空的分组跟踪订阅按来源分组类型展示；无匹配部署的目标路径不返回。
 func (s *DeployService) GetTargets(resourceType string) ([]model.TargetInfo, error) {
 	deploymentsByTarget, err := s.deployRepo.GetDeploymentsByTarget()
 	if err != nil {
@@ -404,8 +408,10 @@ func (s *DeployService) GetTargets(resourceType string) ([]model.TargetInfo, err
 				filtered = append(filtered, items[i])
 			}
 
-			// 该 deployment 在当前类型下无任何 item，跳过
-			if len(filtered) == 0 {
+			// 真实空集合仍可保持分组跟踪，须能在来源类型的部署列表中显式撤销。
+			// 不能把其他类型的非空部署（只是过滤后为空）混入当前模块。
+			if len(filtered) == 0 && !(len(items) == 0 && d.Track == 1 && deployGroup != nil &&
+				(resourceType == "" || deployGroup.Type == resourceType)) {
 				continue
 			}
 			ti.Deployments = append(ti.Deployments, model.DeploymentDetail{
@@ -681,12 +687,15 @@ func (s *DeployService) DeploySingleResourceToTarget(deploymentID string, resour
 // 参数 deployType: 部署类型（空字符串时自动从 deployment 记录获取）
 // 返回: 错误信息
 func (s *DeployService) UndeployResourceFromTarget(resourceID, deploymentID, targetPath, deployType string) error {
-	// 如果未指定 deployType，从 deployment 记录获取
+	deployment, err := s.deployRepo.GetDeploymentByID(deploymentID)
+	if err != nil {
+		return err
+	}
+	if deployment == nil {
+		return fmt.Errorf("部署记录不存在: %s", deploymentID)
+	}
 	if deployType == "" {
-		d, err := s.deployRepo.GetDeploymentByID(deploymentID)
-		if err == nil && d != nil {
-			deployType = d.DeployType
-		}
+		deployType = deployment.DeployType
 	}
 
 	items, err := s.deployRepo.GetDeploymentItemsByResourceID(resourceID)
@@ -694,25 +703,59 @@ func (s *DeployService) UndeployResourceFromTarget(resourceID, deploymentID, tar
 		return err
 	}
 
+	resource, err := s.resourceRepo.GetResourceByID(resourceID)
+	if err != nil {
+		return err
+	}
+	isMerge := deployType == "merge"
+	if resource != nil {
+		isMerge = isMergeResourceType(resource.Type)
+	}
+	var matched []model.DeploymentItem
 	for _, item := range items {
-		if item.DeploymentID != deploymentID {
-			continue
+		if item.DeploymentID == deploymentID {
+			matched = append(matched, item)
 		}
-		if deployType == "merge" {
-			s.removeMergeResource(targetPath, item.ResourceID)
+	}
+	// 先更新元数据：失败时不相减合并数组，重试不会重复扣掉其他资源的同值元素。
+	if err := s.removeFromMetaJSON(targetPath, deploymentID, resourceID); err != nil {
+		return err
+	}
+	if len(matched) > 0 {
+		if isMerge {
+			if err := s.removeMergeResource(targetPath, resourceID); err != nil {
+				return err
+			}
 		} else {
-			if _, e := os.Lstat(item.LinkPath); e == nil {
-				os.Remove(item.LinkPath)
+			for _, item := range matched {
+				if err := os.Remove(item.LinkPath); err != nil && !os.IsNotExist(err) {
+					return err
+				}
 			}
 		}
-		s.deployRepo.DeleteDeploymentItem(item.ID)
+	}
+	for _, item := range matched {
+		if err := s.deployRepo.DeleteDeploymentItem(item.ID); err != nil {
+			return err
+		}
 	}
 
-	// 如果 deployment 下没有其他 item 了，删除整条 deployment 记录
 	count, err := s.deployRepo.GetDeploymentItemCount(deploymentID)
-	if err == nil && count == 0 {
-		s.removeFromMetaJSON(targetPath, deploymentID)
-		s.deployRepo.DeleteDeployment(deploymentID)
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		if err := s.removeFromMetaJSON(targetPath, deploymentID); err != nil {
+			return err
+		}
+		// 分组/Preset 的追踪关系须跨越空集合，新增资源才能继续自动部署。
+		// 显式撤销整个部署仍由 Undeploy 删除记录。
+		trackingCollection := deployment.Track == 1 &&
+			((deployment.GroupID != nil && *deployment.GroupID != "") ||
+				(deployment.PresetID != nil && *deployment.PresetID != ""))
+		if !trackingCollection {
+			return s.deployRepo.DeleteDeployment(deploymentID)
+		}
 	}
 
 	return nil
@@ -1025,16 +1068,17 @@ func pickLinkPath(m map[string]interface{}) string {
 //
 // 规则(与 util.DeepMerge 的合并语义对称):
 //   - 沿相同路径下行,某一层两边都存在同一个 key 时:
-//       · 两边该 key 的值【都是 map】 → 可深度合并,继续向更深一层递归比较
-//       · 两边该 key 的值【都是 array】 → 可拼接合并,不冲突(数组永不冲突)
-//       · 否则(任一方为标量,或一方 map/array 另一方非同类) → 该位置发生覆盖,即【冲突】
+//     · 两边该 key 的值【都是 map】 → 可深度合并,继续向更深一层递归比较
+//     · 两边该 key 的值【都是 array】 → 可拼接合并,不冲突(数组永不冲突)
+//     · 否则(任一方为标量,或一方 map/array 另一方非同类) → 该位置发生覆盖,即【冲突】
 //   - 某层 key 不同 → 该分支分叉,不再深入(不冲突)
 //
 // 示例:
-//   {a:{a1:[{a51}]}}     vs {a:{a1:[{a52}]}}        → a 深入, a1 两边都是数组 → 拼接, 不冲突
-//   {a:{a1:{...}}}       vs {a:{b1:{...}}}          → a 同名且都是 map 深入, a1≠b1 分叉 → 不冲突
-//   {a:{a1:1}}           vs {a:{a1:2}}              → a 深入, a1 同名但都是标量 → 冲突
-//   {a:{a1:{...}}}       vs {a:{a1:[...]}}          → a1 一方 map 一方 array → 类型不一致, 冲突
+//
+//	{a:{a1:[{a51}]}}     vs {a:{a1:[{a52}]}}        → a 深入, a1 两边都是数组 → 拼接, 不冲突
+//	{a:{a1:{...}}}       vs {a:{b1:{...}}}          → a 同名且都是 map 深入, a1≠b1 分叉 → 不冲突
+//	{a:{a1:1}}           vs {a:{a1:2}}              → a 深入, a1 同名但都是标量 → 冲突
+//	{a:{a1:{...}}}       vs {a:{a1:[...]}}          → a1 一方 map 一方 array → 类型不一致, 冲突
 func configsConflict(a, b map[string]interface{}) bool {
 	for k, av := range a {
 		bv, ok := b[k]
@@ -1529,31 +1573,37 @@ func subtractSequenceNode(seq *yamlv3.Node, frag []interface{}) {
 
 // removeConfigResourceKeys 根据资源 ID 读取其 Config 片段，从目标文件中移除该资源写入的所有 key
 // (兼容旧 API 调用; 复用 removeConfigKeysFromTarget)
-func (s *DeployService) removeConfigResourceKeys(targetPath, resourceID string) {
+func (s *DeployService) removeConfigResourceKeys(targetPath, resourceID string) error {
+	if _, err := os.Stat(targetPath); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
 	r, err := s.resourceRepo.GetResourceByID(resourceID)
-	cfg := map[string]interface{}{}
-	if err == nil && r != nil {
-		cfg, _, _ = s.readConfigFragment(r)
+	if err != nil || r == nil {
+		return err
 	}
-	if !util.FileExists(targetPath) {
-		return
+	cfg, _, err := s.readConfigFragment(r)
+	if err != nil {
+		return err
 	}
-	_ = s.removeConfigKeysFromTarget(targetPath, cfg)
+	return s.removeConfigKeysFromTarget(targetPath, cfg)
 }
 
 // removePromptResourceMarkers 根据资源 ID 从目标 .md 文件中删除其分隔符标记块
 // resourceID 即资源 UUID,直接作为分隔符锚点
 // 目标文件不存在时静默跳过(与 config 行为一致)
-func (s *DeployService) removePromptResourceMarkers(targetPath, resourceID string) {
-	if !util.FileExists(targetPath) {
-		return
-	}
+func (s *DeployService) removePromptResourceMarkers(targetPath, resourceID string) error {
 	data, err := os.ReadFile(targetPath)
 	if err != nil {
-		return
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
 	}
 	stripped := util.StripPromptBlock(string(data), resourceID)
-	_ = os.WriteFile(targetPath, []byte(stripped), 0644)
+	return os.WriteFile(targetPath, []byte(stripped), 0644)
 }
 
 // removeMergeResource 按资源 Type 分流的 merge 撤销
@@ -1562,13 +1612,15 @@ func (s *DeployService) removePromptResourceMarkers(targetPath, resourceID strin
 //
 // 资源已不存在时(如先删了资源)无法判定 type,默认按 config 兜底
 // (历史数据多为 config; prompt 资源删除时已先级联撤销部署,不会走到此分支)
-func (s *DeployService) removeMergeResource(targetPath, resourceID string) {
-	r, _ := s.resourceRepo.GetResourceByID(resourceID)
-	if r != nil && r.Type == "prompt" {
-		s.removePromptResourceMarkers(targetPath, resourceID)
-		return
+func (s *DeployService) removeMergeResource(targetPath, resourceID string) error {
+	r, err := s.resourceRepo.GetResourceByID(resourceID)
+	if err != nil {
+		return err
 	}
-	s.removeConfigResourceKeys(targetPath, resourceID)
+	if r != nil && r.Type == "prompt" {
+		return s.removePromptResourceMarkers(targetPath, resourceID)
+	}
+	return s.removeConfigResourceKeys(targetPath, resourceID)
 }
 
 // isMergeResourceType 返回该资源类型的部署语义是否为 merge（深度合并写入目标文件）。
@@ -1653,12 +1705,13 @@ func (s *DeployService) checkItemHealth(deployment *model.Deployment, item *mode
 	return "ok"
 }
 
-// metaDirFor 计算目标路径对应的 .aiResource 目录
-//   - MCP 目标是 .json 文件 → meta 放在该文件的父目录下（文件下不能建目录）
-//   - skill/agent 目标是目录 → meta 放在该目录下
+// metaDirFor 将文件目标的元数据放在父目录，目录目标的元数据放在目录内。
+// 缺失目标按已支持的配置/Prompt 后缀回退，供撤销和历史记录恢复使用。
 func metaDirFor(targetPath string) string {
 	base := targetPath
-	if filepath.Ext(targetPath) == ".json" {
+	info, err := os.Stat(targetPath)
+	if (err == nil && !info.IsDir()) || (err != nil &&
+		(util.DetectConfigFormat(targetPath) != "" || strings.EqualFold(filepath.Ext(targetPath), ".md"))) {
 		base = filepath.Dir(targetPath)
 	}
 	return filepath.Join(base, ".aiResource")
@@ -1705,57 +1758,51 @@ func (s *DeployService) writeMetaJSON(targetPath string, deployment *model.Deplo
 	os.WriteFile(metaPath, output, 0644)
 }
 
-// removeFromMetaJSON 从 _meta.json 中移除部署记录
-func (s *DeployService) removeFromMetaJSON(targetPath, deploymentID string) {
+// removeFromMetaJSON 移除部署记录；指定 resourceID 时只移除该资源，保留同部署其他项。
+func (s *DeployService) removeFromMetaJSON(targetPath, deploymentID string, resourceID ...string) error {
 	metaPath := filepath.Join(metaDirFor(targetPath), "_meta.json")
-	if !util.FileExists(metaPath) {
-		return
-	}
-
 	data, err := os.ReadFile(metaPath)
 	if err != nil {
-		return
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
 	}
 
 	var meta model.MetaJSON
 	if err := json.Unmarshal(data, &meta); err != nil {
-		return
+		return err
 	}
 
-	var filtered []model.MetaDeployment
+	filtered := make([]model.MetaDeployment, 0, len(meta.Deployments))
 	for _, d := range meta.Deployments {
-		if d.DeploymentID != deploymentID {
+		if d.DeploymentID != deploymentID || (len(resourceID) > 0 && d.ResourceUUID != resourceID[0]) {
 			filtered = append(filtered, d)
 		}
+	}
+	if len(filtered) == len(meta.Deployments) {
+		return nil
 	}
 	meta.Deployments = filtered
 
 	output, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
-		return
+		return err
 	}
-	os.WriteFile(metaPath, output, 0644)
+	return os.WriteFile(metaPath, output, 0644)
 }
 
 // cleanOldDeploymentItems 清理资源在指定目标路径的旧部署明细记录
 // 若清理后 deployment 下无其他明细，则删除整条 deployment 记录
-func (s *DeployService) cleanOldDeploymentItems(resourceID, targetPath string) {
-	items, err := s.deployRepo.GetDeploymentItemsByResourceAndTarget(resourceID, targetPath)
-	if err != nil || len(items) == 0 {
-		return
+func (s *DeployService) cleanOldDeploymentItems(resourceID, targetPath string) error {
+	emptyDeployments, err := s.deployRepo.RemoveResourceFromDeployments(resourceID, targetPath)
+	if err != nil {
+		return err
 	}
-
-	for _, item := range items {
-		// 删除明细记录
-		s.deployRepo.DeleteDeploymentItem(item.ID)
-		// 检查该 deployment 是否还有其他 item
-		count, err := s.deployRepo.GetDeploymentItemCount(item.DeploymentID)
-		if err == nil && count == 0 {
-			// 无其他明细，删除整条部署记录和 _meta.json 引用
-			s.removeFromMetaJSON(targetPath, item.DeploymentID)
-			s.deployRepo.DeleteDeployment(item.DeploymentID)
-		}
+	for _, deploymentID := range emptyDeployments {
+		s.removeFromMetaJSON(targetPath, deploymentID)
 	}
+	return nil
 }
 
 // RestoreFromMeta 从目标路径的 _meta.json 还原部署记录
@@ -2612,6 +2659,41 @@ func (s *DeployService) DeployPreset(req *model.DeployPresetReq, presetID string
 	if len(byType) == 0 {
 		return nil, model.NewBizError(model.ErrDeployInvalid, "preset 没有任何资源,无法部署")
 	}
+	var selectedIDs map[string]bool
+	if req.ResourceIDs != nil {
+		if len(req.ResourceIDs) == 0 {
+			return nil, model.NewBizError(model.ErrDeployInvalid, "至少选择一个资源")
+		}
+		all := map[string]model.Resource{}
+		for _, resources := range byType {
+			for _, resource := range resources {
+				all[resource.ID] = resource
+			}
+		}
+		selectedIDs = make(map[string]bool, len(req.ResourceIDs))
+		for _, id := range req.ResourceIDs {
+			if _, ok := all[id]; !ok {
+				return nil, model.NewBizError(model.ErrDeployInvalid, "选择的资源不属于该 Preset")
+			}
+			if selectedIDs[id] {
+				return nil, model.NewBizError(model.ErrDeployInvalid, "资源选择不能重复")
+			}
+			selectedIDs[id] = true
+		}
+		if len(selectedIDs) == len(all) {
+			selectedIDs = nil // 全选继续使用动态全量语义
+		} else {
+			for t, resources := range byType {
+				filtered := make([]model.Resource, 0, len(resources))
+				for _, resource := range resources {
+					if selectedIDs[resource.ID] {
+						filtered = append(filtered, resource)
+					}
+				}
+				byType[t] = filtered
+			}
+		}
+	}
 
 	// 2. 解析路径组
 	var spec model.PathSpec
@@ -2693,6 +2775,44 @@ func (s *DeployService) DeployPreset(req *model.DeployPresetReq, presetID string
 
 	// 4. 对每个类型部署
 	var created []model.Deployment
+	saveScopes := func(deployments []model.Deployment) error {
+		if selectedIDs == nil {
+			return nil
+		}
+		for i, dep := range deployments {
+			var ids []string
+			for _, resource := range byType["skill"] {
+				if dep.TargetPath == spec.SkillPath {
+					ids = append(ids, resource.ID)
+				}
+			}
+			for _, resource := range byType["prompt"] {
+				if dep.TargetPath == spec.PromptPath {
+					ids = append(ids, resource.ID)
+				}
+			}
+			for _, resource := range byType["config"] {
+				if configAssign[resource.ID] == dep.TargetPath {
+					ids = append(ids, resource.ID)
+				}
+			}
+			for _, resource := range byType["mdconfig"] {
+				if mdconfigAssign[resource.ID] == dep.TargetPath {
+					ids = append(ids, resource.ID)
+				}
+			}
+			if err := s.deployRepo.SetPresetDeploymentScope(dep.ID, ids); err != nil {
+				var rollbackErrors []string
+				for _, pending := range deployments[i:] {
+					if rollbackErr := s.Undeploy(pending.ID); rollbackErr != nil {
+						rollbackErrors = append(rollbackErrors, rollbackErr.Error())
+					}
+				}
+				return model.NewBizError(model.ErrSystemDB, fmt.Sprintf("保存 preset 部署范围失败: %v（回滚: %s）", err, strings.Join(rollbackErrors, "; ")))
+			}
+		}
+		return nil
+	}
 	for _, t := range presetTypeOrder {
 		resources, ok := byType[t]
 		if !ok || len(resources) == 0 {
@@ -2701,19 +2821,25 @@ func (s *DeployService) DeployPreset(req *model.DeployPresetReq, presetID string
 		if t == "mdconfig" {
 			// mdconfig 按目标路径分组，每组一条 deployment
 			deps, mErr := s.deployMdConfigByAssignment(resources, mdconfigAssign, req.Track, presetIDPtr)
+			created = append(created, deps...)
+			if scopeErr := saveScopes(deps); scopeErr != nil {
+				return created, scopeErr
+			}
 			if mErr != nil {
 				return created, mErr
 			}
-			created = append(created, deps...)
 			continue
 		}
 		if t == "config" {
 			// config 按目标路径分组，每组一条 deployment
 			deps, cErr := s.deployConfigByAssignment(resources, configAssign, req.Track, presetIDPtr)
+			created = append(created, deps...)
+			if scopeErr := saveScopes(deps); scopeErr != nil {
+				return created, scopeErr
+			}
 			if cErr != nil {
 				return created, cErr
 			}
-			created = append(created, deps...)
 			continue
 		}
 		ids := make([]string, 0, len(resources))
@@ -2732,6 +2858,9 @@ func (s *DeployService) DeployPreset(req *model.DeployPresetReq, presetID string
 			return created, dErr
 		}
 		created = append(created, *dep)
+		if scopeErr := saveScopes([]model.Deployment{*dep}); scopeErr != nil {
+			return created, scopeErr
+		}
 	}
 
 	s.broadcastEvent("preset:deployed", map[string]interface{}{"preset_id": presetID})
@@ -2768,11 +2897,31 @@ func (s *DeployService) RedeployPreset(presetID string) ([]model.Deployment, err
 	// 3. 记录每个 target_path 对应的 track 状态，然后撤销所有旧部署
 	type targetInfo struct {
 		track bool
+		ids   map[string]bool
+		full  bool
 	}
-	targets := map[string]targetInfo{}
+	targets := map[string]*targetInfo{}
 	for _, dep := range existing {
-		targets[dep.TargetPath] = targetInfo{track: dep.Track == 1}
-		_ = s.Undeploy(dep.ID)
+		info := targets[dep.TargetPath]
+		if info == nil {
+			info = &targetInfo{ids: map[string]bool{}}
+			targets[dep.TargetPath] = info
+		}
+		info.track = dep.Track == 1
+		scope, scopeErr := s.deployRepo.GetPresetDeploymentScope(dep.ID)
+		if scopeErr != nil {
+			return nil, scopeErr
+		}
+		if scope == nil {
+			info.full = true
+		} else {
+			for _, id := range scope {
+				info.ids[id] = true
+			}
+		}
+		if err := s.Undeploy(dep.ID); err != nil {
+			return nil, err
+		}
 	}
 
 	// 4. 对每个 target_path，找出匹配的资源类型重新部署
@@ -2780,6 +2929,15 @@ func (s *DeployService) RedeployPreset(presetID string) ([]model.Deployment, err
 	for targetPath, info := range targets {
 		for _, t := range presetTypeOrder {
 			resources, ok := byType[t]
+			if !info.full {
+				filtered := make([]model.Resource, 0, len(resources))
+				for _, resource := range resources {
+					if info.ids[resource.ID] {
+						filtered = append(filtered, resource)
+					}
+				}
+				resources = filtered
+			}
 			if !ok || len(resources) == 0 {
 				continue
 			}
@@ -2802,6 +2960,12 @@ func (s *DeployService) RedeployPreset(presetID string) ([]model.Deployment, err
 				continue
 			}
 			created = append(created, *dep)
+			if !info.full {
+				if scopeErr := s.deployRepo.SetPresetDeploymentScope(dep.ID, ids); scopeErr != nil {
+					_ = s.Undeploy(dep.ID)
+					return created, scopeErr
+				}
+			}
 		}
 	}
 
@@ -2911,6 +3075,16 @@ func (s *DeployService) ListPresetGroupDrifts(presetID string) (map[string]model
 	}
 
 	for gid, g := range involved {
+		var groupDeployments []model.Deployment
+		for _, dep := range deployments {
+			if tg := s.groupOfTarget(groups, dep.TargetPath); tg != nil && tg.ID == gid {
+				groupDeployments = append(groupDeployments, dep)
+			}
+		}
+		groupResources, _, scopeErr := s.scopePresetResources(presetID, groupDeployments, byType)
+		if scopeErr != nil {
+			return nil, scopeErr
+		}
 		// 该路径组下、按类型聚合的已部署资源集
 		deployedByType := map[string]map[string]bool{}
 		for i := range deployments {
@@ -2938,7 +3112,7 @@ func (s *DeployService) ListPresetGroupDrifts(presetID string) (map[string]model
 		var missingTypes []string
 		for _, rtype := range presetTypeOrder {
 			expected := map[string]bool{}
-			for _, r := range byType[rtype] {
+			for _, r := range groupResources[rtype] {
 				expected[r.ID] = true
 			}
 			if len(expected) == 0 {
@@ -2960,7 +3134,7 @@ func (s *DeployService) ListPresetGroupDrifts(presetID string) (map[string]model
 		for rtype := range subTypes {
 			deployed := deployedByType[rtype]
 			expected := map[string]bool{}
-			for _, r := range byType[rtype] {
+			for _, r := range groupResources[rtype] {
 				expected[r.ID] = true
 			}
 			for rid := range deployed {
@@ -3005,6 +3179,28 @@ func (s *DeployService) GetPresetGroupStatus(presetID, groupID string) (*model.P
 	byType, err := s.loadPresetResources(presetID)
 	if err != nil {
 		return nil, err
+	}
+	var groupDeployments []model.Deployment
+	for _, dep := range deployments {
+		if tg := s.groupOfTarget(groups, dep.TargetPath); tg != nil && tg.ID == groupID {
+			groupDeployments = append(groupDeployments, dep)
+		}
+	}
+	byType, fullScope, err := s.scopePresetResources(presetID, groupDeployments, byType)
+	if err != nil {
+		return nil, err
+	}
+	scopeIDs := map[string]bool{}
+	if !fullScope {
+		for _, dep := range groupDeployments {
+			ids, scopeErr := s.deployRepo.GetPresetDeploymentScope(dep.ID)
+			if scopeErr != nil {
+				return nil, scopeErr
+			}
+			for _, id := range ids {
+				scopeIDs[id] = true
+			}
+		}
 	}
 
 	// 该路径组下、每种类型对应的 deployment（若已部署）。
@@ -3080,6 +3276,9 @@ func (s *DeployService) GetPresetGroupStatus(presetID, groupID string) (*model.P
 			}
 		}
 		for rid := range deployedSet {
+			if !fullScope && !scopeIDs[rid] {
+				continue
+			}
 			if _, ok := expected[rid]; ok {
 				continue
 			}
@@ -3141,6 +3340,9 @@ func (s *DeployService) GetPresetGroupStatus(presetID, groupID string) (*model.P
 			}
 			// 残留：部署在该路径但已不在 preset
 			for rid := range deployedSet {
+				if !fullScope && !scopeIDs[rid] {
+					continue
+				}
 				if presetMdConfigIDs[rid] {
 					continue
 				}
@@ -3209,6 +3411,9 @@ func (s *DeployService) GetPresetGroupStatus(presetID, groupID string) (*model.P
 			}
 			// 残留：部署在该路径但已不在 preset
 			for rid := range deployedSet {
+				if !fullScope && !scopeIDs[rid] {
+					continue
+				}
 				if presetConfigIDs[rid] {
 					continue
 				}
@@ -3278,6 +3483,16 @@ func (s *DeployService) RedeployPresetGroup(presetID, groupID string, configAssi
 		return nil, model.NewBizError(model.ErrSystemDB, err.Error())
 	}
 	byType, err := s.loadPresetResources(presetID)
+	if err != nil {
+		return nil, err
+	}
+	var groupDeployments []model.Deployment
+	for _, dep := range deployments {
+		if tg := s.groupOfTarget(groups, dep.TargetPath); tg != nil && tg.ID == groupID {
+			groupDeployments = append(groupDeployments, dep)
+		}
+	}
+	byType, fullScope, err := s.scopePresetResources(presetID, groupDeployments, byType)
 	if err != nil {
 		return nil, err
 	}
@@ -3370,6 +3585,41 @@ func (s *DeployService) RedeployPresetGroup(presetID, groupID string, configAssi
 	}
 	subTypes := typesWithSubPath(g)
 	var created []model.Deployment
+	saveRedeployedScopes := func(deps []model.Deployment) error {
+		if fullScope {
+			return nil
+		}
+		for i, dep := range deps {
+			var scope []string
+			for _, r := range byType["skill"] {
+				if dep.TargetPath == g.SkillPath {
+					scope = append(scope, r.ID)
+				}
+			}
+			for _, r := range byType["prompt"] {
+				if dep.TargetPath == g.PromptPath {
+					scope = append(scope, r.ID)
+				}
+			}
+			for _, r := range byType["config"] {
+				if configCurrentPath[r.ID] == dep.TargetPath {
+					scope = append(scope, r.ID)
+				}
+			}
+			for _, r := range byType["mdconfig"] {
+				if mdconfigCurrentPath[r.ID] == dep.TargetPath {
+					scope = append(scope, r.ID)
+				}
+			}
+			if err := s.deployRepo.SetPresetDeploymentScope(dep.ID, scope); err != nil {
+				for _, pending := range deps[i:] {
+					_ = s.Undeploy(pending.ID)
+				}
+				return err
+			}
+		}
+		return nil
+	}
 	for _, t := range presetTypeOrder {
 		if !subTypes[t] {
 			continue
@@ -3385,6 +3635,9 @@ func (s *DeployService) RedeployPresetGroup(presetID, groupID string, configAssi
 				continue
 			}
 			created = append(created, deps...)
+			if err := saveRedeployedScopes(deps); err != nil {
+				return created, err
+			}
 			continue
 		}
 		if t == "config" {
@@ -3395,6 +3648,9 @@ func (s *DeployService) RedeployPresetGroup(presetID, groupID string, configAssi
 				continue
 			}
 			created = append(created, deps...)
+			if err := saveRedeployedScopes(deps); err != nil {
+				return created, err
+			}
 			continue
 		}
 		ids := make([]string, 0, len(resources))
@@ -3412,6 +3668,9 @@ func (s *DeployService) RedeployPresetGroup(presetID, groupID string, configAssi
 			continue
 		}
 		created = append(created, *dep)
+		if err := saveRedeployedScopes([]model.Deployment{*dep}); err != nil {
+			return created, err
+		}
 	}
 
 	s.broadcastEvent("preset:deployed", map[string]interface{}{"preset_id": presetID})
@@ -3426,8 +3685,7 @@ func (s *DeployService) UndeployAllPreset(presetID string) error {
 	}
 	for _, dep := range deployments {
 		if err := s.Undeploy(dep.ID); err != nil {
-			// 继续尝试撤销其余
-			continue
+			return err
 		}
 	}
 	return nil
@@ -3438,6 +3696,7 @@ func (s *DeployService) UndeployAllPreset(presetID string) error {
 // 实现:
 //  1. 撤销每个 preset 部署的"过时"链接（资源已不在 preset 中）
 //  2. 补齐"新增"资源的链接
+//
 // 仅对 track=1 的 deployment 生效；static 部署不动
 func (s *DeployService) SyncPresetDeployments(presetID string) {
 	deployments, err := s.deployRepo.ListDeploymentsByPreset(presetID)
@@ -3457,6 +3716,15 @@ func (s *DeployService) SyncPresetDeployments(presetID string) {
 		if dep.Track != 1 {
 			continue
 		}
+		// 每条 tracking deployment 独立遵守目标级快照；nil 表示旧版动态全量。
+		scope, err := s.deployRepo.GetPresetDeploymentScope(dep.ID)
+		if err != nil {
+			continue
+		}
+		allowed := map[string]bool{}
+		for _, id := range scope {
+			allowed[id] = true
+		}
 		// 取该 deployment 当前所有 item
 		items, err := s.deployRepo.GetDeploymentItems(dep.ID)
 		if err != nil {
@@ -3464,6 +3732,9 @@ func (s *DeployService) SyncPresetDeployments(presetID string) {
 		}
 		// 撤销已不在 preset 的 item
 		for _, item := range items {
+			if scope != nil && !allowed[item.ResourceID] {
+				continue
+			}
 			if !currentIDs[item.ResourceID] {
 				s.UndeployResourceFromTarget(item.ResourceID, dep.ID, dep.TargetPath, dep.DeployType)
 			}
@@ -3471,6 +3742,9 @@ func (s *DeployService) SyncPresetDeployments(presetID string) {
 		// 补齐新增资源
 		for _, rs := range byType {
 			for _, r := range rs {
+				if scope != nil && !allowed[r.ID] {
+					continue
+				}
 				// 判断该资源类型与该 deployment 目标类型一致
 				if !s.resourceTypeMatchesTarget(r.Type, dep.TargetPath) {
 					continue

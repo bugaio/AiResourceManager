@@ -8,6 +8,7 @@ import (
 	"github.com/anthropic/airesourcemanager/internal/model"
 	"github.com/anthropic/airesourcemanager/internal/repo"
 	"github.com/anthropic/airesourcemanager/internal/util"
+	"go.uber.org/zap"
 )
 
 // setupDeploySvc 建临时 DB + repo + DeployService（含 preset/pathGroup 注入）
@@ -207,5 +208,80 @@ func TestSummarizeAndUndeployAtPaths(t *testing.T) {
 	deps, _ := svc.deployRepo.ListDeploymentsByPreset(presetID)
 	if len(deps) != 1 {
 		t.Errorf("应只剩 A 一条部署，实际 %d", len(deps))
+	}
+}
+
+func TestDeleteLastGroupResourceKeepsTracking(t *testing.T) {
+	svc, _, _, rr, dir := setupDeploySvc(t)
+	groupID := "tracking-group"
+	if err := svc.groupRepo.InsertGroup(&model.Group{ID: groupID, Name: groupID, Type: "config"}); err != nil {
+		t.Fatal(err)
+	}
+	first := createConfigResource(t, rr, dir, "", "first", `{"managed":{"first":1}}`)
+	if err := svc.groupRepo.AddResourcesToGroup(groupID, []string{first.ID}); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "tracking.json")
+	if err := os.WriteFile(target, []byte(`{"unmanaged":true}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	dep, err := svc.Deploy(&model.DeployRequest{GroupID: &groupID, TargetPath: target, Track: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resources := NewResourceService(rr, dir)
+	resources.SetDeployService(svc)
+	if _, err := resources.DeleteResource(first.ID, true, false); err != nil {
+		t.Fatal(err)
+	}
+	if kept, err := svc.deployRepo.GetDeploymentByID(dep.ID); err != nil || kept == nil {
+		t.Fatalf("删空后丢失分组追踪: %v", err)
+	}
+	if items, err := svc.deployRepo.GetDeploymentItems(dep.ID); err != nil || len(items) != 0 {
+		t.Fatalf("删空后部署项未清理: %v %v", items, err)
+	}
+	data, err := os.ReadFile(target)
+	if err != nil || !contains(string(data), "unmanaged") || contains(string(data), "first") {
+		t.Fatalf("误删目标其他配置或残留已删项: %s %v", data, err)
+	}
+	second := createConfigResource(t, rr, dir, "", "second", `{"managed":{"second":2}}`)
+	logger := zap.NewNop()
+	groups := NewGroupService(svc.groupRepo, NewHub(logger), logger)
+	groups.SetDeployService(svc)
+	if err := groups.AddResources(groupID, []string{second.ID}); err != nil {
+		t.Fatal(err)
+	}
+	items, err := svc.deployRepo.GetDeploymentItems(dep.ID)
+	if err != nil || len(items) != 1 || items[0].ResourceID != second.ID {
+		t.Fatalf("删空后新增资源未自动部署: %v %v", items, err)
+	}
+	if err := svc.Undeploy(dep.ID); err != nil {
+		t.Fatal(err)
+	}
+	if kept, err := svc.deployRepo.GetDeploymentByID(dep.ID); err != nil || kept != nil {
+		t.Fatalf("显式撤销未删除追踪部署: %v %v", kept, err)
+	}
+}
+
+func TestEmptyStaticAndSingleResourceDeploymentsAreRemoved(t *testing.T) {
+	for _, tracked := range []bool{false, true} {
+		t.Run(map[bool]string{false: "static", true: "single-tracked"}[tracked], func(t *testing.T) {
+			svc, _, _, rr, dir := setupDeploySvc(t)
+			r := createConfigResource(t, rr, dir, "", "single", `{"managed":1}`)
+			target := filepath.Join(dir, "single.json")
+			if err := os.WriteFile(target, []byte("{}"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			dep, err := svc.Deploy(&model.DeployRequest{ResourceID: &r.ID, TargetPath: target, Track: tracked})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.UndeployResourceFromTarget(r.ID, dep.ID, target, ""); err != nil {
+				t.Fatal(err)
+			}
+			if kept, err := svc.deployRepo.GetDeploymentByID(dep.ID); err != nil || kept != nil {
+				t.Fatalf("单资源部署不应保留空记录: %v %v", kept, err)
+			}
+		})
 	}
 }

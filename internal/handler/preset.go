@@ -25,6 +25,7 @@ func RegisterPresetRoutes(group *gin.RouterGroup, h *PresetHandler) {
 	{
 		r.GET("", h.handleList)
 		r.POST("", h.handleCreate)
+		r.POST("/:id/copy", h.handleCopy)
 		r.GET("/:id", h.handleGet)
 		r.PUT("/:id", h.handleUpdate)
 		r.DELETE("/:id", h.handleDelete)
@@ -67,6 +68,20 @@ func (h *PresetHandler) handleCreate(c *gin.Context) {
 		return
 	}
 	Success(c, p)
+}
+
+func (h *PresetHandler) handleCopy(c *gin.Context) {
+	var req model.CopyContainerReq
+	if err := c.ShouldBindJSON(&req); err != nil && err != io.EOF {
+		Error(c, model.ErrParamValidation, "参数校验失败: "+err.Error())
+		return
+	}
+	preset, err := h.svc.CopyPreset(c.Param("id"), req)
+	if err != nil {
+		handleBizError(c, err)
+		return
+	}
+	Success(c, preset)
 }
 
 // handleGet

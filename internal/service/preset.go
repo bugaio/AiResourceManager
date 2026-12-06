@@ -7,6 +7,8 @@ package service
 import (
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/anthropic/airesourcemanager/internal/model"
@@ -17,12 +19,12 @@ import (
 
 // PresetService Preset 业务服务
 type PresetService struct {
-	repo        *repo.PresetRepo
+	repo         *repo.PresetRepo
 	resourceRepo *repo.ResourceRepo
-	resourceSvc *ResourceService
-	deploySvc   *DeployService
-	hub         *Hub
-	logger      *zap.Logger
+	resourceSvc  *ResourceService
+	deploySvc    *DeployService
+	hub          *Hub
+	logger       *zap.Logger
 }
 
 // NewPresetService 创建 PresetService
@@ -73,6 +75,109 @@ func (s *PresetService) CreatePreset(req *model.CreatePresetReq) (*model.Preset,
 	return p, nil
 }
 
+// CopyPreset 独立复制私有资源，继续关联全局资源，不继承任何部署。
+func (s *PresetService) CopyPreset(id string, requests ...model.CopyContainerReq) (*model.Preset, error) {
+	var req model.CopyContainerReq
+	if len(requests) > 0 {
+		req = requests[0]
+	}
+	source, err := s.repo.GetPresetByID(id)
+	if err != nil {
+		return nil, model.NewBizError(model.ErrSystemDB, err.Error())
+	}
+	if source == nil {
+		return nil, model.NewBizError(model.ErrPresetNotFound, "preset 不存在")
+	}
+	if s.resourceSvc == nil {
+		return nil, model.NewBizError(model.ErrSystemInternal, "资源服务未注入")
+	}
+	name, err := containerCopyName(source.Name, req)
+	if err != nil {
+		return nil, err
+	}
+	now := timeNow()
+	target := &model.Preset{ID: util.NewUUID(), Name: name, Description: source.Description, CreatedAt: now, UpdatedAt: now, Deployments: []model.Deployment{}}
+	exists, err := s.repo.CheckPresetNameExists(target.Name, "")
+	if err != nil {
+		return nil, model.NewBizError(model.ErrSystemDB, err.Error())
+	}
+	if exists {
+		return nil, model.NewBizError(model.ErrPresetDuplicateName, "preset 名称已存在: "+target.Name)
+	}
+	linkedIDs, err := s.repo.ListPresetResources(id)
+	if err != nil {
+		return nil, model.NewBizError(model.ErrSystemDB, err.Error())
+	}
+	privateIDs, err := s.repo.ListPrivateResourceIDs(id)
+	if err != nil {
+		return nil, model.NewBizError(model.ErrSystemDB, err.Error())
+	}
+	selected, err := selectCopyIDs(append(append([]string{}, linkedIDs...), privateIDs...), req.ResourceIDs)
+	if err != nil {
+		return nil, err
+	}
+	if req.ResourceIDs != nil {
+		chosen := make(map[string]bool, len(selected))
+		for _, rid := range selected {
+			chosen[rid] = true
+		}
+		filter := func(ids []string) []string {
+			result := make([]string, 0, len(ids))
+			for _, rid := range ids {
+				if chosen[rid] {
+					result = append(result, rid)
+				}
+			}
+			return result
+		}
+		linkedIDs, privateIDs = filter(linkedIDs), filter(privateIDs)
+	}
+	var linked, private, copies []*model.Resource
+	s.resourceSvc.BeginImport()
+	defer s.resourceSvc.EndImport()
+	cleanup := func(cause error) error {
+		cause = cleanupResourceCopies(copies, cause)
+		if err := os.RemoveAll(filepath.Join(s.resourceSvc.baseDir, "presets", target.ID)); err != nil {
+			return fmt.Errorf("%w；清理 preset 副本目录失败: %v", cause, err)
+		}
+		return cause
+	}
+	for _, rid := range linkedIDs {
+		resource, err := s.resourceRepo.GetResourceByID(rid)
+		if err != nil {
+			return nil, cleanup(err)
+		}
+		if resource == nil || !isValidType(resource.Type) || resource.OwnerPresetID != nil {
+			return nil, cleanup(model.NewBizError(model.ErrPrivateResourceCross, "来源 preset 关联了失效、非法类型或私有资源: "+rid))
+		}
+		linked = append(linked, resource)
+	}
+	for _, rid := range privateIDs {
+		resource, err := s.resourceRepo.GetResourceByID(rid)
+		if err != nil {
+			return nil, cleanup(err)
+		}
+		if resource == nil || resource.OwnerPresetID == nil || *resource.OwnerPresetID != id || !isValidType(resource.Type) {
+			return nil, cleanup(model.NewBizError(model.ErrPrivateResourceCross, "来源 preset 私有资源已失效或归属异常: "+rid))
+		}
+		private = append(private, resource)
+	}
+	for _, resource := range private {
+		copied, err := s.resourceSvc.prepareResourceCopy(resource, resource.Name, &target.ID)
+		if err != nil {
+			return nil, cleanup(err)
+		}
+		copies = append(copies, copied)
+	}
+	if err := s.repo.InsertPresetCopy(source, target, private, copies, linked, req.ResourceIDs != nil); err != nil {
+		return nil, cleanup(err)
+	}
+	target.PrivateCount, target.LinkedCount = len(copies), len(linked)
+	target.ResourceCount = target.PrivateCount + target.LinkedCount
+	s.broadcast("preset:created", map[string]interface{}{"id": target.ID})
+	return target, nil
+}
+
 // UpdatePreset 更新 preset
 func (s *PresetService) UpdatePreset(id string, req *model.UpdatePresetReq) (*model.Preset, error) {
 	p, err := s.repo.GetPresetByID(id)
@@ -115,24 +220,33 @@ func (s *PresetService) DeletePreset(id string) error {
 	// 1. 撤销所有部署
 	if s.deploySvc != nil {
 		if err := s.deploySvc.UndeployAllPreset(id); err != nil {
-			s.logger.Warn("撤销 preset 部署失败", zap.String("id", id), zap.Error(err))
+			return err
 		}
 	}
 
 	// 2. 物理删除私有资源（含文件）
-	privateIDs, _ := s.repo.ListPrivateResourceIDs(id)
-	if s.resourceSvc != nil {
-		for _, rid := range privateIDs {
-			if err := s.resourceSvc.DeletePrivateResource(rid); err != nil {
-				s.logger.Warn("删除私有资源失败", zap.String("rid", rid), zap.Error(err))
-			}
+	privateIDs, err := s.repo.ListPrivateResourceIDs(id)
+	if err != nil {
+		return err
+	}
+	if len(privateIDs) > 0 && s.resourceSvc == nil {
+		return model.NewBizError(model.ErrResourceFileIO, "资源服务不可用，Preset 已保留")
+	}
+	for _, rid := range privateIDs {
+		if err := s.resourceSvc.DeletePrivateResource(rid); err != nil {
+			return err
 		}
 	}
 
 	// 3. 解除所有 preset_resource 关联（外键 CASCADE 也会自动清理,这里显式删确保稳定）
-	linkedIDs, _ := s.repo.ListPresetResources(id)
+	linkedIDs, err := s.repo.ListPresetResources(id)
+	if err != nil {
+		return err
+	}
 	if len(linkedIDs) > 0 {
-		_ = s.repo.UnlinkResources(id, linkedIDs)
+		if err := s.repo.UnlinkResources(id, linkedIDs); err != nil {
+			return err
+		}
 	}
 
 	// 4. 删 preset 本体
@@ -293,7 +407,7 @@ func (s *PresetService) LinkResources(presetID string, resourceIDs []string) err
 	return nil
 }
 
-// UnlinkResources 解除关联并重新部署受影响的 deployment
+// UnlinkResources 先清理跟踪部署，再解除关联；清理失败保留关联以便重试。
 func (s *PresetService) UnlinkResources(presetID string, resourceIDs []string) error {
 	p, err := s.repo.GetPresetByID(presetID)
 	if err != nil {
@@ -302,11 +416,47 @@ func (s *PresetService) UnlinkResources(presetID string, resourceIDs []string) e
 	if p == nil {
 		return model.NewBizError(model.ErrPresetNotFound, "preset 不存在")
 	}
-	if err := s.repo.UnlinkResources(presetID, resourceIDs); err != nil {
+	linked, err := s.repo.ListPresetResources(presetID)
+	if err != nil {
 		return model.NewBizError(model.ErrSystemDB, err.Error())
 	}
-	if s.deploySvc != nil {
-		s.deploySvc.SyncPresetDeployments(presetID)
+	requested := make(map[string]bool, len(resourceIDs))
+	for _, id := range resourceIDs {
+		requested[id] = true
+	}
+	selected := make(map[string]bool)
+	for _, id := range linked {
+		if requested[id] {
+			selected[id] = true
+		}
+	}
+	if s.deploySvc != nil && len(selected) > 0 {
+		deployments, err := s.deploySvc.deployRepo.ListDeploymentsByPreset(presetID)
+		if err != nil {
+			return model.NewBizError(model.ErrSystemDB, err.Error())
+		}
+		for _, dep := range deployments {
+			if dep.Track != 1 {
+				continue
+			}
+			items, err := s.deploySvc.deployRepo.GetDeploymentItems(dep.ID)
+			if err != nil {
+				return model.NewBizError(model.ErrSystemDB, err.Error())
+			}
+			cleaned := make(map[string]bool)
+			for _, item := range items {
+				if !selected[item.ResourceID] || cleaned[item.ResourceID] {
+					continue
+				}
+				if err := s.deploySvc.UndeployResourceFromTarget(item.ResourceID, dep.ID, dep.TargetPath, dep.DeployType); err != nil {
+					return model.NewBizError(model.ErrDeployFailed, "跟踪部署清理失败，关联已保留，可重试："+err.Error())
+				}
+				cleaned[item.ResourceID] = true
+			}
+		}
+	}
+	if err := s.repo.UnlinkResources(presetID, resourceIDs); err != nil {
+		return model.NewBizError(model.ErrSystemDB, err.Error())
 	}
 	s.broadcast("preset:resource_changed", map[string]interface{}{"preset_id": presetID})
 	return nil
@@ -321,7 +471,19 @@ func (s *PresetService) CreatePrivateResource(presetID string, req *model.Create
 	if p == nil {
 		return nil, model.NewBizError(model.ErrPresetNotFound, "preset 不存在")
 	}
-	resource, err := s.resourceSvc.CreatePrivateResource(presetID, req)
+	var resource *model.Resource
+	if req.SourceResourceID != "" {
+		conf, checkErr := s.CheckPresetConfigConflicts(presetID, []string{req.SourceResourceID})
+		if checkErr != nil {
+			return nil, checkErr
+		}
+		if conf.HasConflict {
+			return nil, model.NewBizErrorWithData(model.ErrDeployFailed, "复制的 config 与已有资源冲突", map[string]interface{}{"config_conflicts": conf.Conflicts})
+		}
+		resource, err = s.resourceSvc.CopyPrivateResource(presetID, req.SourceResourceID)
+	} else {
+		resource, err = s.resourceSvc.CreatePrivateResource(presetID, req)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -353,14 +515,14 @@ func (s *PresetService) presetConfigResourceIDs(presetID string) ([]string, erro
 	return configIDs, nil
 }
 
-// CheckPresetConfigConflicts 检测候选 config 与 preset 中【已有的其他】config 是否冲突。
+// CheckPresetConfigConflicts 检测候选 config 与 preset 已有及本批其他候选 config 是否冲突。
 //
 // 统一服务两个场景:
 //   - 关联场景: candidateIDs = 待关联的全局 config 资源 ID
 //   - 编辑场景: candidateIDs = 正在保存的私有 config 自身 ID(已落库,读其当前文件内容)
 //
-// "已有" = preset 当前所有 config 资源(关联+私有) 减去候选自身。
-// 双层循环逐个候选 × 已有比对,使用路径树语义 configsConflict。
+// 比较范围 = preset 当前 config 资源(关联+私有) 与本批候选的并集，排除候选自身。
+// 双层循环使用路径树语义 configsConflict。
 func (s *PresetService) CheckPresetConfigConflicts(presetID string, candidateIDs []string) (*model.CheckPresetConfigConflictsResp, error) {
 	if s.deploySvc == nil {
 		return &model.CheckPresetConfigConflictsResp{}, nil
@@ -378,9 +540,14 @@ func (s *PresetService) CheckPresetConfigConflicts(presetID string, candidateIDs
 	if err != nil {
 		return nil, model.NewBizError(model.ErrSystemDB, err.Error())
 	}
-	candidateSet := map[string]bool{}
-	for _, id := range candidateIDs {
-		candidateSet[id] = true
+	// 同时比较本批候选；保留编辑时跳过自身的语义。
+	seen := map[string]bool{}
+	comparisonIDs := make([]string, 0, len(existingIDs)+len(candidateIDs))
+	for _, id := range append(existingIDs, candidateIDs...) {
+		if !seen[id] {
+			seen[id] = true
+			comparisonIDs = append(comparisonIDs, id)
+		}
 	}
 
 	resp := &model.CheckPresetConfigConflictsResp{Conflicts: []model.PresetConfigConflict{}}
@@ -394,9 +561,9 @@ func (s *PresetService) CheckPresetConfigConflicts(presetID string, candidateIDs
 			continue // 空内容不可能冲突
 		}
 		var hits []model.PresetConfigConflictItem
-		for _, eid := range existingIDs {
-			if eid == cid || candidateSet[eid] {
-				continue // 跳过自身、跳过同批候选(候选间不在此处比，避免重复阻断)
+		for _, eid := range comparisonIDs {
+			if eid == cid {
+				continue
 			}
 			existingCfg := s.deploySvc.readConfigFragmentByID(eid)
 			if configsConflict(candidateCfg, existingCfg) {

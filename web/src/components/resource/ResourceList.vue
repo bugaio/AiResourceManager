@@ -80,13 +80,8 @@ function handleCommand(cmd: string, row: Resource) {
   else if (cmd === 'editContent') emit('editContent', row)
   else if (cmd === 'deploy') emit('deploy', row)
   else if (cmd === 'viewLinks') emit('viewLinks', row)
-  else if (cmd === 'delete') {
-    if (isAllGroup.value) {
-      emit('delete', row)
-    } else {
-      emit('removeFromGroup', row)
-    }
-  }
+  else if (cmd === 'delete') emit('delete', row)
+  else if (cmd === 'removeFromGroup') emit('removeFromGroup', row)
 }
 
 /** 某行是否被 preset 关联 */
@@ -161,7 +156,8 @@ function handleRowDblClick(row: Resource) {
               <el-dropdown-item command="editContent">编辑内容</el-dropdown-item>
               <el-dropdown-item command="deploy">部署</el-dropdown-item>
               <el-dropdown-item v-if="rowHasLinks(row)" command="viewLinks" divided>查看关联</el-dropdown-item>
-              <el-dropdown-item command="delete" divided>{{ isAllGroup ? '删除' : '从分组移除' }}</el-dropdown-item>
+              <el-dropdown-item v-if="!isAllGroup" command="removeFromGroup" divided>从分组移除</el-dropdown-item>
+              <el-dropdown-item command="delete" divided>删除</el-dropdown-item>
             </el-dropdown-menu>
           </template>
         </el-dropdown>

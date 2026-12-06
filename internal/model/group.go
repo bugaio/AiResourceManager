@@ -5,6 +5,7 @@ import "time"
 
 // Group 分组实体，对应数据库 group 表
 type Group struct {
+	FolderID      string    `json:"folder_id"`      // 空字符串表示根目录
 	ID            string    `json:"id"`             // UUID 主键
 	Name          string    `json:"name"`           // 分组名称
 	Type          string    `json:"type"`           // 分组类型: skill/agent/config/prompt

@@ -8,6 +8,8 @@ export interface Resource {
   type: ResourceType
   name: string
   description: string
+  /** 后端持久化的扩展元数据 JSON */
+  metadata?: string
   path: string
   file_path: string
   created_at: string
@@ -17,6 +19,12 @@ export interface Resource {
   /** 关联此资源的 preset 列表（list 接口附带，用于显示 🔒） */
   preset_links?: Array<{ id: string; name: string }>
 }
+
+/** 本地导入草稿：保留原始 File，外层确认时才上传。 */
+export type LocalImportDraft = { name: string; description: string } & (
+  | { type: 'skill'; files: File[]; relPaths: string[] }
+  | { type: 'mdconfig'; file: File }
+)
 
 /** 分页响应 */
 export interface PaginatedList<T> {

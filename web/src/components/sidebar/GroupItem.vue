@@ -5,16 +5,22 @@ import type { Group } from '@/types/group'
 const props = defineProps<{
   group: Group
   isActive: boolean
+  copying?: boolean
 }>()
 
 const emit = defineEmits<{
   rename: [group: Group]
+  copy: [group: Group]
+  move: [group: Group]
   delete: [group: Group]
 }>()
 
 /** 处理下拉命令 */
 function handleCommand(cmd: string) {
+  if (props.copying) return
   if (cmd === 'rename') emit('rename', props.group)
+  else if (cmd === 'copy') emit('copy', props.group)
+  else if (cmd === 'move') emit('move', props.group)
   else if (cmd === 'delete') emit('delete', props.group)
 }
 </script>
@@ -48,8 +54,10 @@ function handleCommand(cmd: string) {
       </span>
       <template #dropdown>
         <el-dropdown-menu>
-          <el-dropdown-item command="rename">重命名</el-dropdown-item>
-          <el-dropdown-item command="delete">删除</el-dropdown-item>
+          <el-dropdown-item command="rename" :disabled="copying">重命名</el-dropdown-item>
+          <el-dropdown-item command="copy" :disabled="copying">{{ copying ? '复制中...' : '复制' }}</el-dropdown-item>
+          <el-dropdown-item command="move" :disabled="copying">移动到文件夹</el-dropdown-item>
+          <el-dropdown-item command="delete" :disabled="copying">删除</el-dropdown-item>
         </el-dropdown-menu>
       </template>
     </el-dropdown>

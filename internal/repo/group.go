@@ -30,15 +30,84 @@ func (repo *GroupRepo) InsertGroup(g *model.Group) error {
 	repo.db.Lock()
 	defer repo.db.Unlock()
 
-	_, err := repo.db.Conn.Exec(
-		`INSERT INTO "group" (id, name, type, color, description, sort_order, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		g.ID, g.Name, g.Type, g.Color, g.Description, g.SortOrder, g.CreatedAt, g.UpdatedAt,
+	if err := validateGroupFolder(repo.db.Conn, g.FolderID, g.Type); err != nil {
+		return err
+	}
+	order, err := nextFolderOrder(repo.db.Conn, g.Type, g.FolderID)
+	if err != nil {
+		return err
+	}
+	g.SortOrder = order
+	_, err = repo.db.Conn.Exec(
+		`INSERT INTO "group" (id, name, type, color, description, sort_order, created_at, updated_at, folder_id)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''))`,
+		g.ID, g.Name, g.Type, g.Color, g.Description, g.SortOrder, g.CreatedAt, g.UpdatedAt, g.FolderID,
 	)
 	if err != nil {
 		return fmt.Errorf("插入分组失败: %w", err)
 	}
 	return nil
+}
+
+// InsertGroupCopy 原子写入新分组、资源和关联，不触发部署。
+func (repo *GroupRepo) InsertGroupCopy(source *model.Group, target *model.Group, sources, copies []*model.Resource, subset ...bool) error {
+	repo.db.Lock()
+	defer repo.db.Unlock()
+	tx, err := repo.db.Conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var count int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM "group" WHERE id = ? AND type = ? AND name = ?`, source.ID, source.Type, source.Name).Scan(&count); err != nil {
+		return err
+	}
+	if count != 1 {
+		return model.NewBizError(model.ErrGroupNotFound, "来源分组已失效或改变")
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM "group" WHERE type = ? AND name = ?`, target.Type, target.Name).Scan(&count); err != nil {
+		return err
+	}
+	if count > 0 {
+		return model.NewBizError(model.ErrGroupExists, "同类型下分组名称已存在: "+target.Name)
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM group_resource WHERE group_id = ?`, source.ID).Scan(&count); err != nil {
+		return err
+	}
+	if (len(subset) == 0 || !subset[0]) && count != len(sources) {
+		return fmt.Errorf("来源分组内容已改变，请重试")
+	}
+	for _, r := range sources {
+		if err := validateCopySource(tx, r, nil); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM group_resource WHERE group_id = ? AND resource_id = ?`, source.ID, r.ID).Scan(&count); err != nil {
+			return err
+		}
+		if count != 1 {
+			return fmt.Errorf("来源分组关联已改变: %s", r.Name)
+		}
+	}
+	if err := tx.QueryRow(`SELECT COALESCE(folder_id, '') FROM "group" WHERE id = ?`, source.ID).Scan(&target.FolderID); err != nil {
+		return err
+	}
+	target.SortOrder, err = nextFolderOrder(tx, target.Type, target.FolderID)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO "group" (id, name, type, color, description, sort_order, created_at, updated_at, folder_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''))`,
+		target.ID, target.Name, target.Type, target.Color, target.Description, target.SortOrder, target.CreatedAt, target.UpdatedAt, target.FolderID); err != nil {
+		return err
+	}
+	if err := insertCopiedResources(tx, copies); err != nil {
+		return err
+	}
+	for _, r := range copies {
+		if _, err := tx.Exec(`INSERT INTO group_resource (group_id, resource_id, created_at) VALUES (?, ?, ?)`, target.ID, r.ID, target.CreatedAt); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // GetGroupByID 根据 ID 查询分组
@@ -50,9 +119,9 @@ func (repo *GroupRepo) GetGroupByID(id string) (*model.Group, error) {
 
 	g := &model.Group{}
 	err := repo.db.Conn.QueryRow(
-		`SELECT id, name, type, color, description, sort_order, created_at, updated_at
+		`SELECT id, name, type, color, description, sort_order, created_at, updated_at, COALESCE(folder_id, '')
 		 FROM "group" WHERE id = ?`, id,
-	).Scan(&g.ID, &g.Name, &g.Type, &g.Color, &g.Description, &g.SortOrder, &g.CreatedAt, &g.UpdatedAt)
+	).Scan(&g.ID, &g.Name, &g.Type, &g.Color, &g.Description, &g.SortOrder, &g.CreatedAt, &g.UpdatedAt, &g.FolderID)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -93,8 +162,8 @@ func (repo *GroupRepo) ListGroups(groupType string, page, pageSize int) ([]model
 
 	// 分页查询
 	offset := (page - 1) * pageSize
-	listQuery := `SELECT id, name, type, color, description, sort_order, created_at, updated_at FROM "group"` +
-		whereClause + " ORDER BY sort_order ASC, created_at DESC LIMIT ? OFFSET ?"
+	listQuery := `SELECT id, name, type, color, description, sort_order, created_at, updated_at, COALESCE(folder_id, '') FROM "group"` +
+		whereClause + " ORDER BY sort_order ASC, created_at DESC, id LIMIT ? OFFSET ?"
 	listArgs := append(args, pageSize, offset)
 
 	rows, err := repo.db.Conn.Query(listQuery, listArgs...)
@@ -106,7 +175,7 @@ func (repo *GroupRepo) ListGroups(groupType string, page, pageSize int) ([]model
 	var list []model.Group
 	for rows.Next() {
 		var g model.Group
-		if err := rows.Scan(&g.ID, &g.Name, &g.Type, &g.Color, &g.Description, &g.SortOrder, &g.CreatedAt, &g.UpdatedAt); err != nil {
+		if err := rows.Scan(&g.ID, &g.Name, &g.Type, &g.Color, &g.Description, &g.SortOrder, &g.CreatedAt, &g.UpdatedAt, &g.FolderID); err != nil {
 			return nil, 0, fmt.Errorf("扫描分组行失败: %w", err)
 		}
 		list = append(list, g)
@@ -384,12 +453,12 @@ func (repo *GroupRepo) GetFirstGroupByResourceID(resourceID string) (*model.Grou
 
 	g := &model.Group{}
 	err := repo.db.Conn.QueryRow(
-		`SELECT g.id, g.name, g.type, g.color, g.sort_order, g.created_at, g.updated_at
+		`SELECT g.id, g.name, g.type, g.color, g.sort_order, g.created_at, g.updated_at, COALESCE(g.folder_id, '')
 		 FROM "group" g
 		 JOIN group_resource gr ON g.id = gr.group_id
 		 WHERE gr.resource_id = ?
 		 LIMIT 1`, resourceID,
-	).Scan(&g.ID, &g.Name, &g.Type, &g.Color, &g.SortOrder, &g.CreatedAt, &g.UpdatedAt)
+	).Scan(&g.ID, &g.Name, &g.Type, &g.Color, &g.SortOrder, &g.CreatedAt, &g.UpdatedAt, &g.FolderID)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}

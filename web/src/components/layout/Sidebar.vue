@@ -2,32 +2,42 @@
 /** 侧边栏：分组列表 + 目标路径，均支持折叠 */
 import { ref } from "vue"
 import { useRouter } from "vue-router"
-import { ElMessage, ElPopover, ElInput, ElButton } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import GroupList from '@/components/sidebar/GroupList.vue'
 import TargetList from '@/components/sidebar/TargetList.vue'
 import { useGroupStore } from '@/stores/group'
 
 const groupStore = useGroupStore()
 const router = useRouter()
+const groupList = ref<InstanceType<typeof GroupList>>()
+function handleCreateCommand(command: string) {
+  if (command === 'folder') groupList.value?.createFolder()
+  else {
+    newGroupName.value = ''
+    showCreateDialog.value = true
+  }
+}
 
 const groupCollapsed = ref(false)
 const targetCollapsed = ref(false)
 
 // 新建分组
-const showCreatePopover = ref(false)
+const showCreateDialog = ref(false)
 const newGroupName = ref('')
+const creatingGroup = ref(false)
 
 async function handleCreateGroup() {
   const name = newGroupName.value.trim()
-  if (!name) return
+  if (!name || creatingGroup.value) return
+  creatingGroup.value = true
   try {
     await groupStore.createGroup(name)
     ElMessage.success('分组创建成功')
+    newGroupName.value = ''
+    showCreateDialog.value = false
   } catch (e: any) {
     ElMessage.error(e?.message || '创建失败')
-  }
-  newGroupName.value = ''
-  showCreatePopover.value = false
+  } finally { creatingGroup.value = false }
 }
 </script>
 
@@ -54,44 +64,18 @@ async function handleCreateGroup() {
           <span class="text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">分组</span>
         </div>
         <!-- 新建分组按钮 -->
-        <el-popover
-          v-model:visible="showCreatePopover"
-          placement="bottom-end"
-          :width="220"
-          trigger="click"
-        >
-          <template #reference>
-            <button
-              class="p-0.5 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 transition-colors"
-              title="新建分组"
-              @click.stop
-            >
-              <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" viewBox="0 0 20 20" fill="currentColor">
-                <path fill-rule="evenodd" d="M10 3a1 1 0 011 1v5h5a1 1 0 110 2h-5v5a1 1 0 11-2 0v-5H4a1 1 0 110-2h5V4a1 1 0 011-1z" clip-rule="evenodd" />
-              </svg>
-            </button>
-          </template>
-          <div class="flex flex-col gap-2">
-            <span class="text-sm font-medium">新建分组</span>
-            <el-input
-              v-model="newGroupName"
-              size="small"
-              placeholder="分组名称"
-              @keyup.enter="handleCreateGroup"
-            />
-            <el-button
-              size="small"
-              type="primary"
-              :disabled="!newGroupName.trim()"
-              @click="handleCreateGroup"
-            >
-              确定
-            </el-button>
-          </div>
-        </el-popover>
+        <el-dropdown trigger="click" placement="bottom-end" @command="handleCreateCommand">
+          <button class="sidebar-button p-0.5 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300" aria-label="新建分组或文件夹" @click.stop>
+            <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" viewBox="0 0 20 20" fill="currentColor"><path d="M10 3a1 1 0 011 1v5h5a1 1 0 110 2h-5v5a1 1 0 11-2 0v-5H4a1 1 0 110-2h5V4a1 1 0 011-1z" /></svg>
+          </button>
+          <template #dropdown><el-dropdown-menu>
+            <el-dropdown-item command="group"><span class="sidebar-create-icon" aria-hidden="true">＋</span>新建分组</el-dropdown-item>
+            <el-dropdown-item command="folder"><svg class="sidebar-create-icon w-3.5 h-3.5" aria-hidden="true" viewBox="0 0 20 20" fill="currentColor"><path d="M2 5a2 2 0 012-2h4l2 2h6a2 2 0 012 2v8a2 2 0 01-2 2H4a2 2 0 01-2-2V5z" /></svg>新建文件夹</el-dropdown-item>
+          </el-dropdown-menu></template>
+        </el-dropdown>
       </div>
       <div v-show="!groupCollapsed" class="overflow-y-auto">
-        <GroupList />
+        <GroupList ref="groupList" />
       </div>
     </div>
 
@@ -114,7 +98,7 @@ async function handleCreateGroup() {
           <span class="text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">目标路径</span>
         </div>
         <button
-          class="p-0.5 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 transition-colors"
+          class="sidebar-button p-0.5 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 transition-colors"
           title="目录别名管理"
           @click="router.push('/aliases')"
         >
@@ -128,5 +112,12 @@ async function handleCreateGroup() {
         <TargetList />
       </div>
     </div>
+    <el-dialog v-model="showCreateDialog" title="新建分组" width="360px" :close-on-click-modal="!creatingGroup" :close-on-press-escape="!creatingGroup" :show-close="!creatingGroup">
+      <el-input v-model="newGroupName" placeholder="分组名称" :disabled="creatingGroup" @keyup.enter="handleCreateGroup" />
+      <template #footer>
+        <el-button :disabled="creatingGroup" @click="showCreateDialog = false">取消</el-button>
+        <el-button type="primary" :loading="creatingGroup" :disabled="!newGroupName.trim()" @click="handleCreateGroup">确定</el-button>
+      </template>
+    </el-dialog>
   </aside>
 </template>

@@ -18,21 +18,28 @@
     </div>
 
     <!-- 分组列表 -->
-    <GroupItem
-      v-for="group in groupStore.groups"
-      :key="group.id"
-      :group="group"
-      :is-active="resourceStore.currentGroupId === group.id"
-      @click="resourceStore.setGroupId(group.id)"
-      @rename="handleRename"
-      @delete="handleDelete"
-    />
+    <FolderList ref="folderList" :type="ui.currentType" :items="groupStore.groups" @changed="handleFolderChange">
+      <template #default="{ item: group }">
+        <GroupItem
+          :group="group"
+          :is-active="resourceStore.currentGroupId === group.id"
+          :copying="copyingGroups.has(group.id)"
+          @click="resourceStore.setGroupId(group.id)"
+          @rename="handleRename"
+          @copy="handleCopy"
+          @move="folderList?.openMove(group)"
+          @delete="handleDelete"
+        />
+      </template>
+    </FolderList>
 
     <!-- 加载中 -->
     <div v-if="groupStore.loading" class="text-xs text-gray-400 dark:text-gray-500 px-3 py-1">
       加载中...
     </div>
   </div>
+
+  <CopyContainerDialog v-model="showCopyDialog" :source="copyTarget" :copy="confirmCopy" />
 
   <!-- 重命名对话框 -->
   <el-dialog v-model="showRenameDialog" title="重命名分组" width="360px">
@@ -57,15 +64,27 @@
 
 <script setup lang="ts">
 /** 分组列表组件 - 显示全部 + 各分组项，管理重命名/删除 */
-import { ref, onMounted } from "vue";
+import { ref, watch, onMounted } from "vue";
+import CopyContainerDialog from '@/components/common/CopyContainerDialog.vue';
 import { ElMessage } from "element-plus";
 import { useGroupStore } from "@/stores/group";
 import { useResourceStore } from "@/stores/resource";
 import GroupItem from "./GroupItem.vue";
+import FolderList from "./FolderList.vue";
+import { useUiStore } from "@/stores/ui";
+import { useDeployStore } from "@/stores/deploy";
 import type { Group } from "@/types/group";
 
 const groupStore = useGroupStore();
 const resourceStore = useResourceStore();
+const ui = useUiStore();
+const folderList = ref<{ openCreate(): void; openMove(group: Group): void }>();
+defineExpose({ createFolder: () => folderList.value?.openCreate() });
+async function handleFolderChange() {
+  await groupStore.fetchGroups();
+  if (resourceStore.currentGroupId !== '0' && !groupStore.groups.some((g) => g.id === resourceStore.currentGroupId)) resourceStore.setGroupId('0');
+  useDeployStore().fetchTargets();
+}
 
 // 重命名对话框
 const showRenameDialog = ref(false);
@@ -75,6 +94,28 @@ const renameValue = ref("");
 // 删除确认
 const showDeleteDialog = ref(false);
 const deleteTarget = ref<Group | null>(null);
+
+const copyingGroups = ref<Set<string>>(new Set());
+
+const showCopyDialog = ref(false);
+const copyTarget = ref<Group | null>(null);
+watch(() => ui.currentType, () => { showCopyDialog.value = false; copyTarget.value = null; });
+function handleCopy(group: Group) {
+  if (copyingGroups.value.has(group.id)) return;
+  copyTarget.value = group;
+  showCopyDialog.value = true;
+}
+async function confirmCopy(data: { name: string; resource_ids: string[] }) {
+  const group = copyTarget.value;
+  if (!group || copyingGroups.value.has(group.id)) return;
+  copyingGroups.value.add(group.id);
+  try {
+    const copied = await groupStore.copyGroup(group.id, data);
+    ElMessage.success(`已复制为「${copied.name}」`);
+  } finally {
+    copyingGroups.value.delete(group.id);
+  }
+}
 
 /** 打开重命名对话框 */
 function handleRename(group: Group) {

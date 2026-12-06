@@ -1,3 +1,20 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+/* preflight 关闭时仅重置侧栏交互按钮，不改变全站原生控件。 */
+.sidebar-button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  box-sizing: border-box;
+  cursor: pointer;
+}
+.sidebar-button:focus-visible {
+  outline: 2px solid #3b82f6;
+  outline-offset: -2px;
+}
+.sidebar-button:disabled { cursor: default; opacity: .4; }
+.sidebar-create-icon { display: inline-flex; width: 14px; margin-right: 8px; align-items: center; justify-content: center; }

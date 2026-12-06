@@ -17,23 +17,43 @@ export const useGroupStore = defineStore("group", () => {
   // 加载状态
   const loading = ref(false);
 
-  /** 获取当前类型的分组列表 */
+  let fetchVersion = 0;
+
+  /** 获取当前类型的全部分组，旧类型的异步响应不得覆盖当前列表。 */
   async function fetchGroups() {
+    const type = ui.currentType;
+    const version = ++fetchVersion;
     loading.value = true;
     try {
-      // 并行拉：分组列表 + "全部"资源总数（page_size=1 仅取 total）
       const [resp, all] = await Promise.all([
-        groupApi.fetchGroups({ type: ui.currentType }),
-        fetchResources({ type: ui.currentType, page: 1, page_size: 1 }),
+        groupApi.fetchGroups({ type, page: 1, page_size: 100 }),
+        fetchResources({ type, page: 1, page_size: 1 }),
       ]);
-      groups.value = resp.list ?? [];
+      const list = resp.list ?? [];
+      for (let page = 2; list.length < resp.total; page++) {
+        const next = await groupApi.fetchGroups({ type, page, page_size: 100 });
+        if (!next.list?.length) break;
+        list.push(...next.list);
+      }
+      if (version !== fetchVersion || type !== ui.currentType) return;
+      groups.value = list;
       allCount.value = all.total ?? 0;
     } catch (_e) {
+      if (version !== fetchVersion || type !== ui.currentType) return;
       groups.value = [];
       allCount.value = 0;
     } finally {
-      loading.value = false;
+      if (version === fetchVersion) loading.value = false;
     }
+  }
+
+  async function copyGroup(id: string, data?: Parameters<typeof groupApi.copyGroup>[1]) {
+    const group = await groupApi.copyGroup(id, data);
+    await fetchGroups();
+    if (group.type === ui.currentType && !groups.value.some((g) => g.id === group.id)) {
+      groups.value.push(group);
+    }
+    return group;
   }
 
   /** 创建分组 */
@@ -94,6 +114,7 @@ export const useGroupStore = defineStore("group", () => {
     loading,
     fetchGroups,
     createGroup,
+    copyGroup,
     updateGroup,
     deleteGroup,
     addResources,

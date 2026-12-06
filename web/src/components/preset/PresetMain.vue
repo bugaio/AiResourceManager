@@ -3,7 +3,8 @@
 import { ref, computed } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { usePresetStore } from '@/stores/preset'
-import { deletePrivateResource } from '@/api/preset'
+import { deletePrivateResource, listPresetResources } from '@/api/preset'
+import ManagePresetResourcesDialog from '@/components/preset/ManagePresetResourcesDialog.vue'
 import AddResourceDialog from '@/components/preset/AddResourceDialog.vue'
 import DeployPresetDialog from '@/components/preset/DeployPresetDialog.vue'
 import EditPrivateResourceDialog from '@/components/preset/EditPrivateResourceDialog.vue'
@@ -18,6 +19,27 @@ const presetStore = usePresetStore()
 const addResourceVisible = ref(false)
 const deployDialogVisible = ref(false)
 const presetFormVisible = ref(false)
+const managementVisible = ref(false)
+const managementType = ref<ResourceType>('skill')
+const managementLabel = ref('Skill')
+
+function handleManage(type: ResourceType, label: string) {
+  managementType.value = type
+  managementLabel.value = label
+  managementVisible.value = true
+}
+
+async function handleManagementSuccess(presetId: string) {
+  try {
+    const resources = await listPresetResources(presetId)
+    if (presetStore.currentPresetID === presetId) {
+      presetStore.currentPresetResources = resources
+    }
+    await presetStore.fetchPresets()
+  } catch (e: any) {
+    ElMessage.error(`操作已完成，刷新资源失败：${e?.message || '请刷新页面'}`)
+  }
+}
 
 // 编辑器抽屉
 const editorVisible = ref(false)
@@ -195,10 +217,11 @@ function handleEditResourceInfo(r: PresetResource) {
           >
             <!-- 列头 -->
             <div
-              class="px-3 py-2 border-b border-gray-200 dark:border-gray-700 flex items-center justify-between"
+              class="px-3 py-2 border-b border-gray-200 dark:border-gray-700 flex flex-wrap items-center justify-between gap-x-2 gap-y-1"
             >
               <span class="text-sm font-medium text-gray-700 dark:text-gray-200">{{ col.label }}</span>
-              <span class="text-xs text-gray-400">
+              <el-button text size="small" :disabled="columnStats(col.type).total === 0" :aria-label="`管理 ${col.label}`" @click="handleManage(col.type, col.label)">管理</el-button>
+              <span class="text-xs text-gray-400 w-full">
                 私有 {{ columnStats(col.type).private }} · 关联 {{ columnStats(col.type).linked }}
               </span>
             </div>
@@ -224,6 +247,18 @@ function handleEditResourceInfo(r: PresetResource) {
           </div>
         </div>
       </div>
+
+      <ManagePresetResourcesDialog
+        v-if="presetStore.currentPresetID"
+        v-model:visible="managementVisible"
+        :preset-id="presetStore.currentPresetID"
+        :label="managementLabel"
+        :resources="groupedResources[managementType]"
+        @success="handleManagementSuccess"
+        @edit="handleEditResourceInfo"
+        @edit-content="handleEditContent"
+        @view-content="handleViewContent"
+      />
 
       <!-- 添加资源对话框 -->
       <AddResourceDialog

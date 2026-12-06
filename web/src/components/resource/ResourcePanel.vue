@@ -6,7 +6,7 @@
  * 物理隔离 —— 切换模块时各自的搜索内容原地保留,不会触发其他模块筛选。
  */
 import { ref, computed, watch, onActivated } from 'vue'
-import { ElMessageBox, ElMessage } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import ResourceGrid from '@/components/resource/ResourceGrid.vue'
 import ResourceList from '@/components/resource/ResourceList.vue'
 import GroupDescription from '@/components/resource/GroupDescription.vue'
@@ -17,7 +17,6 @@ import ImportSkillDialog from '@/components/resource/ImportSkillDialog.vue'
 import ImportAgentDialog from '@/components/resource/ImportAgentDialog.vue'
 import EditorDrawer from '@/components/editor/EditorDrawer.vue'
 import DeployDialog from '@/components/deploy/DeployDialog.vue'
-import UnlinkAndDeleteDialog from '@/components/preset/UnlinkAndDeleteDialog.vue'
 import ResourceLinksDialog from '@/components/resource/ResourceLinksDialog.vue'
 import { useUiStore } from '@/stores/ui'
 import { useResourceStore } from '@/stores/resource'
@@ -25,10 +24,9 @@ import { useDeployStore } from '@/stores/deploy'
 import { useSelectionStore } from '@/stores/selection'
 import { usePresetStore } from '@/stores/preset'
 import { usePathGroupStore } from '@/stores/pathGroup'
-import { deleteResource } from '@/api/resource'
+import { deleteResource, getResource } from '@/api/resource'
 import { useGroupStore } from '@/stores/group'
 import type { Resource, ResourceType } from '@/types/resource'
-import type { PresetLinkInfo } from '@/types/preset'
 
 const props = defineProps<{ type: ResourceType }>()
 
@@ -60,10 +58,16 @@ const deployDialogVisible = ref(false)
 const deployResources = ref<Resource[]>([])
 const deployGroupId = ref<string | undefined>(undefined)
 
-// 取消关联并删除对话框
-const unlinkDialogVisible = ref(false)
-const unlinkTarget = ref<Resource | null>(null)
-const unlinkPresets = ref<PresetLinkInfo[]>([])
+// 首次确认只列名单；确认后仅将已部署项集中交给第二次勾选确认。
+const deleteStage = ref<'initial' | 'deployed'>('initial')
+const deleteDialogVisible = ref(false)
+const deleteCandidates = ref<Resource[]>([])
+const deleteCheckedIds = ref<string[]>([])
+const deleteErrors = ref<Record<string, string>>({})
+const deleting = ref(false)
+const deleteAllChecked = computed(() => deleteCandidates.value.length > 0 &&
+  deleteCheckedIds.value.length === deleteCandidates.value.length)
+const deleteIndeterminate = computed(() => deleteCheckedIds.value.length > 0 && !deleteAllChecked.value)
 
 // 查看关联对话框
 const linksDialogVisible = ref(false)
@@ -228,68 +232,108 @@ function handleRefresh() {
   resourceStore.fetchResources(props.type)
 }
 
-/** 删除资源(带确认逻辑) */
+/** 单项、批量共用完整名单确认及后端的关联风险检查。 */
 async function handleDelete(resource: Resource) {
-  if (resource.preset_links && resource.preset_links.length > 0) {
-    unlinkTarget.value = resource
-    unlinkPresets.value = resource.preset_links
-    unlinkDialogVisible.value = true
-    // 弹窗需展示每个 preset 的部署路径组，确保 preset(含 deployments)/路径组数据最新
-    await Promise.all([presetStore.fetchPresets(), pathGroupStore.fetchPathGroups()])
-    return
-  }
-  try {
-    await ElMessageBox.confirm(`确定要删除资源「${resource.name}」吗？`, '确认删除', {
-      confirmButtonText: '确定删除',
-      cancelButtonText: '取消',
-      type: 'warning',
-    })
-  } catch {
-    return
-  }
-  await doDelete(resource, {})
+  await requestDelete([resource.id])
 }
 
-/** 执行删除：捕获 1004(部署)/1005(被锁) */
-async function doDelete(resource: Resource, opts: { confirm?: boolean; unlink?: boolean }) {
+async function handleBatchDelete() {
+  await requestDelete(Array.from(selectionStore.selectedIdsForType(props.type)))
+}
+
+async function requestDelete(ids: string[]) {
+  if (deleting.value || deleteDialogVisible.value || ids.length === 0) return
+  deleting.value = true
   try {
-    await deleteResource(resource.id, opts)
-    ElMessage.success('删除成功')
-    resourceStore.fetchResources(props.type)
-    deployStore.fetchTargets()
-    groupStore.fetchGroups()
+    // 选择可以跨页和搜索；任一详情加载失败时整批停止，不能漏列后继续删除。
+    const resources = await Promise.all([...new Set(ids)].map((id) => getResource(id)))
+    deleteStage.value = 'initial'
+    deleteCandidates.value = resources
+    deleteCheckedIds.value = []
+    deleteErrors.value = {}
+    deleteDialogVisible.value = true
   } catch (e: any) {
-    if (e?.code === 1005) {
-      unlinkTarget.value = resource
-      unlinkPresets.value = e?.data?.presets || []
-      unlinkDialogVisible.value = true
-      await Promise.all([presetStore.fetchPresets(), pathGroupStore.fetchPathGroups()])
-      return
-    }
-    if (e?.message?.includes('部署') || e?.code === 1004) {
-      try {
-        await ElMessageBox.confirm(e.message || '该资源已部署，确定删除？', '确认删除', {
-          confirmButtonText: '确定删除',
-          cancelButtonText: '取消',
-          type: 'warning',
-        })
-        await doDelete(resource, { ...opts, confirm: true })
-      } catch {
-        // 用户取消
-      }
-    } else {
-      ElMessage.error(e?.message || '删除失败')
-    }
+    ElMessage.error(e?.message || '加载待删除资源失败，请重试')
+  } finally {
+    deleting.value = false
   }
 }
 
-/** 取消关联并删除回调 */
-async function handleUnlinkConfirm() {
-  if (!unlinkTarget.value) return
-  await doDelete(unlinkTarget.value, { unlink: true, confirm: true })
-  unlinkDialogVisible.value = false
-  unlinkTarget.value = null
-  unlinkPresets.value = []
+function toggleDeleteAll(checked: boolean | string | number) {
+  if (deleting.value || deleteStage.value !== 'deployed') return
+  deleteCheckedIds.value = checked ? deleteCandidates.value.map((resource) => resource.id) : []
+}
+
+function closeDeleteDialog() {
+  if (!deleting.value) deleteDialogVisible.value = false
+}
+
+async function confirmDelete() {
+  if (deleting.value || !deleteDialogVisible.value) return
+  const deploymentConfirmed = deleteStage.value === 'deployed'
+  const checked = new Set(deleteCheckedIds.value)
+  const resources = deleteCandidates.value.filter((resource) => !deploymentConfirmed || checked.has(resource.id))
+  if (resources.length === 0) return
+  deleting.value = true
+  deleteErrors.value = {}
+  const deletedIds = new Set<string>()
+  const deployed: Resource[] = []
+  try {
+    for (const resource of resources) {
+      const result = await doDelete(resource, deploymentConfirmed)
+      if (result === 'deployed') {
+        deployed.push(resource)
+      } else if (result === 'deleted') {
+        deletedIds.add(resource.id)
+        if (selectionStore.selectedIdsForType(props.type).has(resource.id)) {
+          selectionStore.toggleForType(props.type, resource.id)
+        }
+      }
+    }
+    deleteCandidates.value = deleteCandidates.value.filter((resource) => !deletedIds.has(resource.id))
+    deleteCheckedIds.value = deleteCheckedIds.value.filter((id) => !deletedIds.has(id))
+    if (deletedIds.size > 0) {
+      await Promise.all([
+        resourceStore.fetchResources(props.type), deployStore.fetchTargets(),
+        groupStore.fetchGroups(), presetStore.fetchPresets(),
+      ]).catch((e: any) => ElMessage.error(`删除已完成，刷新列表失败：${e?.message || '请刷新页面'}`))
+      if (state.value.resources.length === 0 && state.value.page > 1) {
+        resourceStore.setPage(Math.max(1, Math.ceil(state.value.total / resourceStore.pageSize)), props.type)
+      }
+    }
+    const failed = resources.length - deletedIds.size - deployed.length
+    if (deployed.length > 0) {
+      // 所有已部署项只集中确认一次；首次检查不会撤销部署或解除其 Preset 关联。
+      for (const resource of deleteCandidates.value) {
+        if (deleteErrors.value[resource.id]) {
+          ElMessage.error(`「${resource.name}」：${deleteErrors.value[resource.id]}，可在资源列表重试`)
+        }
+      }
+      deleteStage.value = 'deployed'
+      deleteCandidates.value = deployed
+      deleteCheckedIds.value = deployed.map((resource) => resource.id)
+      if (deletedIds.size > 0) ElMessage.success(`已删除 ${deletedIds.size} 个未部署资源，其余已部署项请再次确认`)
+    } else if (failed === 0) {
+      deleteDialogVisible.value = false
+      ElMessage.success(`已删除 ${deletedIds.size} 个资源`)
+    } else {
+      ElMessage.warning(`已删除 ${deletedIds.size} 个资源，${failed} 个失败，可在列表中重试`)
+    }
+  } finally {
+    deleting.value = false
+  }
+}
+
+/** 首次仅授权删除未部署项；1004 由服务端在任何变更前返回，集中进入第二次确认。 */
+async function doDelete(resource: Resource, deploymentConfirmed: boolean): Promise<'deleted' | 'deployed' | 'failed'> {
+  try {
+    await deleteResource(resource.id, { confirm: deploymentConfirmed, unlink: true })
+    return 'deleted'
+  } catch (e: any) {
+    if (e?.code === 1004 && !deploymentConfirmed) return 'deployed'
+    deleteErrors.value[resource.id] = e?.message || '删除失败，请重试'
+    return 'failed'
+  }
 }
 
 /** 从分组移除资源 */
@@ -310,14 +354,19 @@ function handleDeploy(resource: Resource) {
   deployDialogVisible.value = true
 }
 
-/** 批量部署(从 BatchBar 触发) */
-function handleBatchDeploy() {
+/** 批量部署(从 BatchBar 触发，选择集可跨分页和筛选) */
+async function handleBatchDeploy() {
   const ids = Array.from(selectionStore.selectedIdsForType(props.type))
-  const selected = state.value.resources.filter((r) => ids.includes(r.id))
-  if (selected.length === 0) return
-  deployResources.value = selected
-  deployGroupId.value = state.value.currentGroupId === '0' ? undefined : state.value.currentGroupId
-  deployDialogVisible.value = true
+  if (ids.length === 0) return
+  const groupId = state.value.currentGroupId
+  try {
+    const selected = await Promise.all(ids.map((id) => getResource(id)))
+    deployResources.value = selected
+    deployGroupId.value = groupId === '0' ? undefined : groupId
+    deployDialogVisible.value = true
+  } catch (e: any) {
+    ElMessage.error(e?.message || '加载选中资源失败，请重试')
+  }
 }
 
 // keep-alive 下每次激活都刷新当前类型：preset 模块可能在别处改动了关联关系
@@ -482,12 +531,14 @@ onActivated(() => resourceStore.fetchResources(props.type))
     </template>
 
     <!-- 批量操作栏 -->
-    <BatchBar :type="props.type" @batch-deploy="handleBatchDeploy" />
+    <BatchBar :type="props.type" @batch-deploy="handleBatchDeploy" @batch-delete="handleBatchDelete" />
 
     <!-- 资源表单对话框 -->
     <ResourceForm
       v-model:visible="formVisible"
       :mode="formMode"
+      :type="props.type"
+      :current-group-id="state.currentGroupId"
       :resource="formResource"
       @success="handleRefresh"
     />
@@ -526,13 +577,59 @@ onActivated(() => resourceStore.fetchResources(props.type))
       @success="handleImportSuccess"
     />
 
-    <!-- 取消关联并删除对话框 -->
-    <UnlinkAndDeleteDialog
-      v-model:visible="unlinkDialogVisible"
-      :resource-name="unlinkTarget?.name || ''"
-      :presets="unlinkPresets"
-      @confirm="handleUnlinkConfirm"
-    />
+    <!-- 两阶段确认：普通名单 → 仅已部署项的可勾选名单。 -->
+    <el-dialog
+      v-model="deleteDialogVisible"
+      :title="deleteStage === 'initial' ? '确认删除' : '资源存在关联部署，需确认删除'"
+      width="560px"
+      class="resource-delete-dialog"
+      :close-on-click-modal="false"
+      :close-on-press-escape="!deleting"
+      :show-close="!deleting"
+    >
+      <el-alert type="warning" :closable="false" show-icon class="mb-4">
+        <template #title>{{ deleteStage === 'initial' ? '将永久删除以下资源及内容' : '以下资源已部署，请勾选需要删除的项' }}</template>
+        <template v-if="deleteStage === 'initial'">如被 Preset 关联，将解除关联；已部署的资源会在下一步集中确认。此操作不可恢复。</template>
+        <template v-else>删除勾选项将撤销其相关部署，并解除 Preset 关联；未勾选项将保留。</template>
+      </el-alert>
+      <div v-if="deleteStage === 'deployed'" class="flex items-center justify-between mb-2">
+        <el-checkbox
+          :model-value="deleteAllChecked"
+          :indeterminate="deleteIndeterminate"
+          :disabled="deleting"
+          @change="toggleDeleteAll"
+        >全选</el-checkbox>
+        <span class="text-sm text-gray-500 dark:text-gray-400" aria-live="polite">
+          已选 {{ deleteCheckedIds.length }} / {{ deleteCandidates.length }} 项
+        </span>
+      </div>
+      <div class="max-h-[45vh] overflow-y-auto border border-gray-200 dark:border-gray-700 rounded p-3">
+        <ul v-if="deleteStage === 'initial'" class="list-disc pl-5 space-y-2" aria-label="待删除资源">
+          <li v-for="resource in deleteCandidates" :key="resource.id" class="break-all">
+            {{ resource.name }}
+            <p v-if="deleteErrors[resource.id]" role="alert" class="text-sm text-red-600 dark:text-red-400">
+              {{ deleteErrors[resource.id] }}
+            </p>
+          </li>
+        </ul>
+        <el-checkbox-group v-else v-model="deleteCheckedIds" :disabled="deleting" aria-label="已部署的待删除资源">
+          <div v-for="resource in deleteCandidates" :key="resource.id" class="py-1">
+            <el-checkbox :label="resource.id" class="!h-auto max-w-full">
+              <span class="whitespace-normal break-all">{{ resource.name }}</span>
+            </el-checkbox>
+            <p v-if="deleteErrors[resource.id]" role="alert" class="pl-6 text-sm text-red-600 dark:text-red-400">
+              {{ deleteErrors[resource.id] }}
+            </p>
+          </div>
+        </el-checkbox-group>
+      </div>
+      <template #footer>
+        <el-button :disabled="deleting" @click="closeDeleteDialog">取消</el-button>
+        <el-button type="danger" :loading="deleting" :disabled="deleteStage === 'deployed' && deleteCheckedIds.length === 0" @click="confirmDelete">
+          确定删除
+        </el-button>
+      </template>
+    </el-dialog>
 
     <!-- 查看关联对话框 -->
     <ResourceLinksDialog

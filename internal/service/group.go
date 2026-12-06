@@ -23,10 +23,11 @@ var groupColors = []string{
 
 // GroupService 分组业务服务
 type GroupService struct {
-	repo      *repo.GroupRepo
-	hub       *Hub
-	logger    *zap.Logger
-	deploySvc *DeployService
+	repo        *repo.GroupRepo
+	hub         *Hub
+	logger      *zap.Logger
+	deploySvc   *DeployService
+	resourceSvc *ResourceService
 }
 
 // NewGroupService 创建分组服务实例
@@ -42,6 +43,89 @@ func NewGroupService(repo *repo.GroupRepo, hub *Hub, logger *zap.Logger) *GroupS
 // 参数 svc: 部署服务实例
 func (s *GroupService) SetDeployService(svc *DeployService) {
 	s.deploySvc = svc
+}
+
+func (s *GroupService) SetResourceService(svc *ResourceService) {
+	s.resourceSvc = svc
+}
+
+// CopyGroup 深复制分组与选中资源，不继承部署或来源的其他关联。
+func (s *GroupService) CopyGroup(id string, requests ...model.CopyContainerReq) (*model.Group, error) {
+	var req model.CopyContainerReq
+	if len(requests) > 0 {
+		req = requests[0]
+	}
+	source, err := s.repo.GetGroupByID(id)
+	if err != nil {
+		return nil, model.NewBizError(model.ErrSystemDB, err.Error())
+	}
+	if source == nil {
+		return nil, model.NewBizError(model.ErrGroupNotFound, "分组不存在")
+	}
+	if !isValidType(source.Type) {
+		return nil, model.NewBizError(model.ErrGroupInvalid, "来源分组类型无效")
+	}
+	if s.resourceSvc == nil {
+		return nil, model.NewBizError(model.ErrSystemInternal, "资源服务未注入")
+	}
+	target := *source
+	target.ID = util.NewUUID()
+	target.Name, err = containerCopyName(source.Name, req)
+	if err != nil {
+		return nil, err
+	}
+	target.CreatedAt, target.UpdatedAt = timeNow(), timeNow()
+	exists, err := s.repo.CheckGroupNameExists(target.Name, target.Type, "")
+	if err != nil {
+		return nil, model.NewBizError(model.ErrSystemDB, err.Error())
+	}
+	if exists {
+		return nil, model.NewBizError(model.ErrGroupExists, "同类型下分组名称已存在: "+target.Name)
+	}
+	ids, err := s.repo.GetGroupResources(id)
+	if err != nil {
+		return nil, model.NewBizError(model.ErrSystemDB, err.Error())
+	}
+	ids, err = selectCopyIDs(ids, req.ResourceIDs)
+	if err != nil {
+		return nil, err
+	}
+	var sources, copies []*model.Resource
+	s.resourceSvc.BeginImport()
+	defer s.resourceSvc.EndImport()
+	for _, rid := range ids {
+		resource, err := s.resourceSvc.repo.GetResourceByID(rid)
+		if err != nil {
+			return nil, cleanupResourceCopies(copies, err)
+		}
+		if resource == nil || resource.Type != source.Type || resource.OwnerPresetID != nil {
+			return nil, cleanupResourceCopies(copies, model.NewBizError(model.ErrGroupInvalid, "来源分组包含失效、类型不符或私有资源: "+rid))
+		}
+		exists, err := s.resourceSvc.repo.CheckNameExists(resource.Type, resource.Name+"-copy", "", nil)
+		if err != nil {
+			return nil, cleanupResourceCopies(copies, err)
+		}
+		if exists {
+			return nil, cleanupResourceCopies(copies, model.NewBizError(model.ErrResourceExists, "同类型下资源名称已存在: "+resource.Name+"-copy"))
+		}
+		sources = append(sources, resource)
+	}
+	for _, resource := range sources {
+		copied, err := s.resourceSvc.prepareResourceCopy(resource, resource.Name+"-copy", nil)
+		if err != nil {
+			return nil, cleanupResourceCopies(copies, err)
+		}
+		copies = append(copies, copied)
+	}
+	if err := s.repo.InsertGroupCopy(source, &target, sources, copies, req.ResourceIDs != nil); err != nil {
+		return nil, cleanupResourceCopies(copies, err)
+	}
+	target.ResourceCount = len(copies)
+	if s.hub != nil {
+		msg, _ := json.Marshal(map[string]interface{}{"type": "resource:updated", "data": map[string]interface{}{"group_id": target.ID}})
+		s.hub.Broadcast(msg)
+	}
+	return &target, nil
 }
 
 // CreateGroup 创建分组
@@ -176,9 +260,12 @@ func (s *GroupService) DeleteGroup(id string) error {
 			zap.String("group_id", id),
 			zap.Int("deployment_count", len(deployments)),
 		)
-		if s.deploySvc != nil {
-			for _, dep := range deployments {
-				s.deploySvc.Undeploy(dep.ID)
+		if s.deploySvc == nil {
+			return model.NewBizError(model.ErrDeployFailed, "部署服务不可用，分组已保留")
+		}
+		for _, dep := range deployments {
+			if err := s.deploySvc.Undeploy(dep.ID); err != nil {
+				return err
 			}
 		}
 	}

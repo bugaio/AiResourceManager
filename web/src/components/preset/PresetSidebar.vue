@@ -7,7 +7,9 @@ import { usePathGroupStore } from '@/stores/pathGroup'
 import { useDeployStore } from '@/stores/deploy'
 import { checkPathExists } from '@/api/deploy'
 import { undeployPresetDeployment } from '@/api/preset'
+import CopyContainerDialog from '@/components/common/CopyContainerDialog.vue'
 import PresetForm from '@/components/preset/PresetForm.vue'
+import FolderList from '@/components/sidebar/FolderList.vue'
 import PathGroupForm from '@/components/preset/PathGroupForm.vue'
 import type { Preset } from '@/types/preset'
 import type { PathGroup } from '@/types/pathGroup'
@@ -21,6 +23,11 @@ const emit = defineEmits<{
 const presetStore = usePresetStore()
 const pathGroupStore = usePathGroupStore()
 const deployStore = useDeployStore()
+const folderList = ref<{ openCreate(): void; openMove(preset: Preset): void }>()
+async function handleFolderChange() {
+  await presetStore.fetchPresets()
+  if (presetStore.currentPresetID && !presetStore.currentPreset) await presetStore.selectPreset(null)
+}
 
 /** 路径组检查状态 — 防止重复点击 */
 const checkingGroups = ref<Set<string>>(new Set())
@@ -158,8 +165,12 @@ async function handleCheckGroup(g: PathGroup) {
   try {
     // 1. 收集该路径组涉及的目标路径
     const targetPaths = new Set<string>(
-      [g.skill_path, ...(g.mdconfig_paths && g.mdconfig_paths.length > 0 ? g.mdconfig_paths : (g.mdconfig_path ? [g.mdconfig_path] : [])), ...(g.config_paths || []), g.prompt_path].filter(Boolean),
+      items.flatMap((item) => item.matchedDeployments.map((dep) => dep.target_path)).filter(Boolean),
     )
+    if (targetPaths.size === 0) {
+      ElMessage.info('该路径组下没有实际部署目标')
+      return
+    }
 
     // 2. 检查每个目标路径是否还存在；不存在则自动撤销关联部署
     const removedPathsMsg: string[] = []
@@ -416,9 +427,35 @@ function handleSelectPreset(id: string) {
   presetStore.selectPreset(id)
 }
 
+const copyingPresets = ref<Set<string>>(new Set())
+
+const showCopyDialog = ref(false)
+const copyTarget = ref<Preset | null>(null)
+function handleCopyPreset(p: Preset) {
+  if (copyingPresets.value.has(p.id)) return
+  copyTarget.value = p
+  showCopyDialog.value = true
+}
+async function confirmCopy(data: { name: string; resource_ids: string[] }) {
+  const p = copyTarget.value
+  if (!p || copyingPresets.value.has(p.id)) return
+  copyingPresets.value.add(p.id)
+  try {
+    const copied = await presetStore.copyPreset(p.id, data)
+    ElMessage.success(`已复制为「${copied.name}」`)
+  } finally {
+    copyingPresets.value.delete(p.id)
+  }
+}
+
 /** preset 菜单 */
 function handlePresetCommand(cmd: string, p: Preset) {
-  if (cmd === 'edit') {
+  if (copyingPresets.value.has(p.id)) return
+  if (cmd === 'move') {
+    folderList.value?.openMove(p)
+  } else if (cmd === 'copy') {
+    handleCopyPreset(p)
+  } else if (cmd === 'edit') {
     presetFormMode.value = 'edit'
     editingPreset.value = p
     presetFormVisible.value = true
@@ -532,18 +569,15 @@ function isRandomGroup(g: PathGroup): boolean {
           </svg>
           <span class="text-xs font-medium text-gray-500 dark:text-gray-400 uppercase">Presets</span>
         </div>
-        <button
-          class="p-0.5 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300"
-          @click="handleCreatePreset"
-        >
-          <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" viewBox="0 0 20 20" fill="currentColor">
-            <path
-              fill-rule="evenodd"
-              d="M10 3a1 1 0 011 1v5h5a1 1 0 110 2h-5v5a1 1 0 11-2 0v-5H4a1 1 0 110-2h5V4a1 1 0 011-1z"
-              clip-rule="evenodd"
-            />
-          </svg>
-        </button>
+        <el-dropdown trigger="click" @command="(command: string) => command === 'folder' ? folderList?.openCreate() : handleCreatePreset()">
+          <button class="sidebar-button p-0.5 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300" aria-label="新建 Preset 或文件夹">
+            <svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" viewBox="0 0 20 20" fill="currentColor"><path d="M10 3a1 1 0 011 1v5h5a1 1 0 110 2h-5v5a1 1 0 11-2 0v-5H4a1 1 0 110-2h5V4a1 1 0 011-1z" /></svg>
+          </button>
+          <template #dropdown><el-dropdown-menu>
+            <el-dropdown-item command="preset"><span class="sidebar-create-icon" aria-hidden="true">＋</span>新建 Preset</el-dropdown-item>
+            <el-dropdown-item command="folder"><svg class="sidebar-create-icon w-3.5 h-3.5" aria-hidden="true" viewBox="0 0 20 20" fill="currentColor"><path d="M2 5a2 2 0 012-2h4l2 2h6a2 2 0 012 2v8a2 2 0 01-2 2H4a2 2 0 01-2-2V5z" /></svg>新建文件夹</el-dropdown-item>
+          </el-dropdown-menu></template>
+        </el-dropdown>
       </div>
       <div v-show="!presetCollapsed" class="overflow-y-auto flex-1 min-h-0">
         <div v-if="presetStore.loading" class="text-xs text-gray-400 px-3 py-1">加载中...</div>
@@ -553,9 +587,9 @@ function isRandomGroup(g: PathGroup): boolean {
         >
           暂无 Preset
         </div>
+        <FolderList ref="folderList" type="preset" :items="presetStore.presets" @changed="handleFolderChange">
+          <template #default="{ item: p }">
         <div
-          v-for="p in presetStore.presets"
-          :key="p.id"
           class="flex items-center justify-between px-3 py-2 rounded-md cursor-pointer text-sm transition-colors"
           :class="
             presetStore.currentPresetID === p.id
@@ -579,12 +613,16 @@ function isRandomGroup(g: PathGroup): boolean {
             >···</span>
             <template #dropdown>
               <el-dropdown-menu>
-                <el-dropdown-item command="edit">编辑</el-dropdown-item>
-                <el-dropdown-item command="delete" divided>删除</el-dropdown-item>
+                <el-dropdown-item command="edit" :disabled="copyingPresets.has(p.id)">编辑</el-dropdown-item>
+                <el-dropdown-item command="move" :disabled="copyingPresets.has(p.id)">移动到文件夹</el-dropdown-item>
+                <el-dropdown-item command="copy" :disabled="copyingPresets.has(p.id)">{{ copyingPresets.has(p.id) ? '复制中...' : '复制' }}</el-dropdown-item>
+                <el-dropdown-item command="delete" :disabled="copyingPresets.has(p.id)" divided>删除</el-dropdown-item>
               </el-dropdown-menu>
             </template>
           </el-dropdown>
         </div>
+          </template>
+        </FolderList>
       </div>
     </div>
 
@@ -764,6 +802,7 @@ function isRandomGroup(g: PathGroup): boolean {
     </div>
 
     <!-- Preset 表单 -->
+    <CopyContainerDialog v-model="showCopyDialog" :source="copyTarget" :copy="confirmCopy" />
     <PresetForm
       v-model:visible="presetFormVisible"
       :mode="presetFormMode"

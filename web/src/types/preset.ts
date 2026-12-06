@@ -3,7 +3,9 @@ import type { Deployment } from './deploy'
 
 /** Preset 主体 */
 export interface Preset {
+  sort_order: number
   id: string
+  folder_id?: string
   name: string
   description: string
   created_at: string
@@ -58,6 +60,8 @@ export interface UpdatePresetReq {
 
 /** 部署 Preset 请求 */
 export interface DeployPresetReq {
+  /** 显式选择的资源 ID；全选/旧调用省略以保持动态全量 */
+  resource_ids?: string[]
   /** 已有路径组 ID（与 manual_paths 二选一） */
   path_group_id?: string
   /** 手动填写的子路径（与 path_group_id 二选一） */

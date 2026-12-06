@@ -6,7 +6,7 @@ import { usePathGroupStore } from '@/stores/pathGroup'
 import { deployPreset } from '@/api/preset'
 import { checkConflicts } from '@/api/deploy'
 import { genRandomGroupName, isConfigFilePath, isDirectoryPath, isPromptFilePath } from '@/utils/pathFormat'
-import type { PresetResource } from '@/types/preset'
+import type { DeployPresetReq, PresetResource } from '@/types/preset'
 import type { ResourceType } from '@/types/resource'
 import type { Deployment } from '@/types/deploy'
 import PresetDeployConflictDialog from './PresetDeployConflictDialog.vue'
@@ -57,7 +57,7 @@ const aliasName = ref('')
 const conflictVisible = ref(false)
 const conflictList = ref<{ type: string; targetPath: string; conflictWith: string; resourceName: string }[]>([])
 // 预检通过后待执行的部署参数
-const pendingDeploySpec = ref<{ path_group_id?: string; manual_paths?: any; config_assignments?: Record<string, string>; mdconfig_assignments?: Record<string, string> } | null>(null)
+const pendingDeploySpec = ref<DeployPresetReq | null>(null)
 // config 分配弹窗
 const assignVisible = ref(false)
 /** 分配完成后的 config 资源 → 目标路径 */
@@ -66,19 +66,20 @@ const configAssignments = ref<Record<string, string>>({})
 const mdconfigAssignVisible = ref(false)
 /** 分配完成后的 mdconfig 资源 → 目标目录 */
 const mdconfigAssignments = ref<Record<string, string>>({})
+const selectedResourceIDs = ref<string[]>([])
+const allSelected = computed(() => props.resources.length > 0 && selectedResourceIDs.value.length === props.resources.length)
+const someSelected = computed(() => selectedResourceIDs.value.length > 0 && !allSelected.value)
+function setAllResources(selected: boolean) {
+  selectedResourceIDs.value = selected ? props.resources.map((r) => r.id) : []
+  configAssignments.value = {}
+  mdconfigAssignments.value = {}
+}
 
-/** preset 实际包含哪些类型的资源 */
-const presentTypes = computed<Set<ResourceType>>(() => {
-  const s = new Set<ResourceType>()
-  for (const r of props.resources) s.add(r.type)
-  return s
-})
-
-/** preset 中的 config 资源 */
-const configResources = computed(() => props.resources.filter((r) => r.type === 'config'))
-
-/** preset 中的 mdconfig 资源 */
-const mdconfigResources = computed(() => props.resources.filter((r) => r.type === 'mdconfig'))
+/** 所选资源涉及的类型和分配项 */
+const selectedResources = computed(() => props.resources.filter((r) => selectedResourceIDs.value.includes(r.id)))
+const presentTypes = computed<Set<ResourceType>>(() => new Set(selectedResources.value.map((r) => r.type)))
+const configResources = computed(() => selectedResources.value.filter((r) => r.type === 'config'))
+const mdconfigResources = computed(() => selectedResources.value.filter((r) => r.type === 'mdconfig'))
 
 /** 选中的路径组对象 */
 const selectedGroup = computed(() =>
@@ -138,6 +139,25 @@ const TYPE_LABEL: Record<string, string> = {
   mdconfig: 'MdConfig',
   config: 'Config',
   prompt: 'Prompt',
+}
+
+const resourceGroups = computed(() => (['skill', 'mdconfig', 'config', 'prompt'] as ResourceType[])
+  .map((type) => {
+    const resources = props.resources.filter((r) => r.type === type)
+    const selectedCount = resources.filter((r) => selectedResourceIDs.value.includes(r.id)).length
+    return {
+      type, resources, selectedCount,
+      allSelected: resources.length > 0 && selectedCount === resources.length,
+      someSelected: selectedCount > 0 && selectedCount < resources.length,
+    }
+  })
+  .filter((group) => group.resources.length > 0))
+
+function setTypeResources(type: ResourceType, selected: boolean) {
+  const ids = props.resources.filter((r) => r.type === type).map((r) => r.id)
+  selectedResourceIDs.value = selected
+    ? [...new Set([...selectedResourceIDs.value, ...ids])]
+    : selectedResourceIDs.value.filter((id) => !ids.includes(id))
 }
 
 /** 路径组模式下缺失的子路径类型 */
@@ -205,6 +225,7 @@ watch(
     aliasName.value = ''
     configAssignments.value = {}
     mdconfigAssignments.value = {}
+    selectedResourceIDs.value = props.resources.map((r) => r.id)
     await pathGroupStore.fetchPathGroups()
     if (props.preselectGroupID) {
       selectedGroupID.value = props.preselectGroupID
@@ -213,12 +234,18 @@ watch(
 )
 
 // 目标变化时清空已有分配（避免用旧目标的分配部署到新目标）
-watch([selectedGroupID, manualConfigPaths, manualMdConfigPaths, mode], () => {
+watch([selectedGroupID, manualConfigPaths, manualMdConfigPaths, mode, selectedResourceIDs], () => {
   configAssignments.value = {}
   mdconfigAssignments.value = {}
+  pendingDeploySpec.value = null
+  conflictVisible.value = false
 }, { deep: true })
 
 async function handleConfirm() {
+  if (selectedResourceIDs.value.length === 0) {
+    ElMessage.warning('请至少选择一个资源')
+    return
+  }
   // 校验
   if (mode.value === 'group') {
     if (!selectedGroupID.value) {
@@ -296,18 +323,19 @@ async function handleConfirm() {
 /** config 分配弹窗确认回调 */
 async function handleAssignConfirm(assignments: Record<string, string>) {
   configAssignments.value = assignments
-  await proceedDeploy()
+  await handleConfirm()
 }
 
 /** mdconfig 分配弹窗确认回调 */
 async function handleMdConfigAssignConfirm(assignments: Record<string, string>) {
   mdconfigAssignments.value = assignments
-  await proceedDeploy()
+  await handleConfirm()
 }
 
 /** 构造部署参数 → 冲突预检 → 部署 */
 async function proceedDeploy() {
-  const deployReq = {
+  const deployReq: DeployPresetReq = {
+    resource_ids: allSelected.value ? undefined : [...selectedResourceIDs.value],
     path_group_id: mode.value === 'group' ? selectedGroupID.value : undefined,
     manual_paths:
       mode.value === 'manual'
@@ -361,7 +389,7 @@ async function runConflictCheck() {
   }
 
   // prompt：单路径批量预检
-  const promptIDs = props.resources.filter((r) => r.type === 'prompt').map((r) => r.id)
+  const promptIDs = selectedResources.value.filter((r) => r.type === 'prompt').map((r) => r.id)
   if (promptIDs.length > 0) {
     const targetPath = mode.value === 'group'
       ? (selectedGroup.value?.prompt_path || '').trim()
@@ -394,7 +422,7 @@ async function handleConflictConfirm() {
  * 手动模式：先用填写的路径创建一个路径组（绑定别名→自定义名，否则随机名），
  * 再按 path_group_id 部署。这样部署一定挂在某个路径组下，侧边栏可正常显示。
  */
-async function doDeploy(deployReq: { path_group_id?: string; manual_paths?: any; track?: boolean; config_assignments?: Record<string, string>; mdconfig_assignments?: Record<string, string> }) {
+async function doDeploy(deployReq: DeployPresetReq) {
   submitting.value = true
   try {
     let groupID = deployReq.path_group_id
@@ -412,10 +440,8 @@ async function doDeploy(deployReq: { path_group_id?: string; manual_paths?: any;
     }
 
     const deployments = await deployPreset(props.presetID, {
+      ...deployReq,
       path_group_id: groupID,
-      track: track.value,
-      config_assignments: configAssignments.value,
-      mdconfig_assignments: mdconfigAssignments.value,
     })
     ElMessage.success('部署成功')
     emit('success')
@@ -433,13 +459,41 @@ async function doDeploy(deployReq: { path_group_id?: string; manual_paths?: any;
   <el-dialog
     v-model="dialogVisible"
     :title="`部署 Preset：${presetName}`"
-    width="560px"
+    class="preset-deploy-dialog"
+    width="min(960px, calc(100vw - 32px))"
+    align-center
     :close-on-click-modal="false"
   >
-    <div v-if="presentTypes.size === 0" class="text-sm text-gray-500 py-4">
+    <div v-if="resources.length === 0" class="text-sm text-gray-500 py-4">
       该 Preset 还没有资源，无法部署
     </div>
     <div v-else class="flex flex-col gap-4">
+      <section class="flex flex-col gap-2">
+        <el-checkbox :model-value="allSelected" :indeterminate="someSelected" @change="setAllResources(Boolean($event))">
+          全选资源 ({{ selectedResourceIDs.length }}/{{ resources.length }})
+        </el-checkbox>
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          <section
+            v-for="group in resourceGroups"
+            :key="group.type"
+            class="min-w-0 border border-gray-200 dark:border-gray-700 rounded p-2"
+          >
+            <el-checkbox
+              :model-value="group.allSelected"
+              :indeterminate="group.someSelected"
+              @change="setTypeResources(group.type, Boolean($event))"
+            >
+              {{ TYPE_LABEL[group.type] }} 全选 ({{ group.selectedCount }}/{{ group.resources.length }})
+            </el-checkbox>
+            <el-checkbox-group v-model="selectedResourceIDs" class="preset-deploy-resources max-h-36 overflow-y-auto overscroll-contain">
+              <el-checkbox v-for="resource in group.resources" :key="resource.id" :value="resource.id">
+                {{ resource.name }}
+              </el-checkbox>
+            </el-checkbox-group>
+          </section>
+        </div>
+      </section>
+
       <!-- 模式切换 -->
       <el-radio-group v-model="mode">
         <el-radio value="group">使用已有路径组</el-radio>
@@ -608,7 +662,7 @@ async function doDeploy(deployReq: { path_group_id?: string; manual_paths?: any;
       <el-button
         type="primary"
         :loading="submitting"
-        :disabled="presentTypes.size === 0 || (mode === 'group' && missingTypes.length > 0)"
+        :disabled="selectedResourceIDs.length === 0 || (mode === 'group' && missingTypes.length > 0)"
         @click="handleConfirm"
       >{{ needMdConfigAssign && needAssign ? '下一步：分配 Config / MdConfig' : needMdConfigAssign ? '下一步：分配 MdConfig' : needAssign ? '下一步：分配 Config' : '部署' }}</el-button>
     </template>
@@ -638,3 +692,29 @@ async function doDeploy(deployReq: { path_group_id?: string; manual_paths?: any;
     @confirm="handleMdConfigAssignConfirm"
   />
 </template>
+
+<style>
+.preset-deploy-dialog {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+}
+
+.preset-deploy-dialog .el-dialog__header,
+.preset-deploy-dialog .el-dialog__footer {
+  flex-shrink: 0;
+}
+
+.preset-deploy-dialog .el-dialog__body {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.preset-deploy-resources {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+</style>

@@ -59,13 +59,8 @@ function handleCommand(cmd: string) {
   else if (cmd === 'deploy') emit('deploy', props.resource)
   else if (cmd === 'reveal') handleReveal()
   else if (cmd === 'viewLinks') emit('viewLinks', props.resource)
-  else if (cmd === 'delete') {
-    if (isAllGroup.value) {
-      emit('delete', props.resource)
-    } else {
-      emit('removeFromGroup', props.resource)
-    }
-  }
+  else if (cmd === 'delete') emit('delete', props.resource)
+  else if (cmd === 'removeFromGroup') emit('removeFromGroup', props.resource)
 }
 
 /** 在文件管理器中打开资源存储位置 */
@@ -117,7 +112,8 @@ async function handleReveal() {
               <el-dropdown-item command="deploy">部署</el-dropdown-item>
               <el-dropdown-item command="reveal">在文件管理器中打开</el-dropdown-item>
               <el-dropdown-item v-if="hasLinks" command="viewLinks" divided>查看关联</el-dropdown-item>
-              <el-dropdown-item command="delete" divided>{{ isAllGroup ? '删除' : '从分组移除' }}</el-dropdown-item>
+              <el-dropdown-item v-if="!isAllGroup" command="removeFromGroup" divided>从分组移除</el-dropdown-item>
+              <el-dropdown-item command="delete" divided>删除</el-dropdown-item>
             </el-dropdown-menu>
           </template>
         </el-dropdown>

@@ -6,12 +6,15 @@ import GroupSelect from '@/components/common/GroupSelect.vue'
 import { useUiStore } from '@/stores/ui'
 import { useGroupStore } from '@/stores/group'
 import { createResource, updateResource } from '@/api/resource'
-import type { Resource } from '@/types/resource'
+import { createGroup } from '@/api/group'
+import type { Resource, ResourceType } from '@/types/resource'
 
 /** 资源创建/编辑表单对话框 */
 const props = defineProps<{
   visible: boolean
   mode: 'create' | 'edit'
+  type: ResourceType
+  currentGroupId: string
   resource?: Resource
 }>()
 
@@ -27,6 +30,12 @@ const groupStore = useGroupStore()
 const formRef = ref<FormInstance>()
 // 提交中状态
 const submitting = ref(false)
+const formType = ref<ResourceType>(props.type)
+const lockedGroupId = ref('')
+const draftGroups = ref<{ id: string; name: string }[]>([])
+// ponytail: 保留已完成的创建步骤，关联失败后在本弹窗重试不会重复创建。
+const createdResource = ref<Resource>()
+const linkedGroupIds = new Set<string>()
 
 // 表单数据
 const form = reactive({
@@ -42,7 +51,12 @@ const rules: FormRules = {
 
 /** 对话框打开时初始化表单 */
 watch(() => props.visible, (val) => {
+  draftGroups.value = []
+  createdResource.value = undefined
+  linkedGroupIds.clear()
   if (val) {
+    formType.value = props.type
+    lockedGroupId.value = props.mode === 'create' && props.currentGroupId !== '0' ? props.currentGroupId : ''
     if (props.mode === 'edit' && props.resource) {
       form.name = props.resource.name
       form.description = props.resource.description || ''
@@ -50,30 +64,52 @@ watch(() => props.visible, (val) => {
     } else {
       form.name = ''
       form.description = ''
-      form.groupIds = []
+      form.groupIds = lockedGroupId.value ? [lockedGroupId.value] : []
     }
+    formRef.value?.clearValidate()
   }
 })
 
+function addDraftGroup(name: string) {
+  if (submitting.value) return
+  const id = `draft:${crypto.randomUUID()}`
+  draftGroups.value.push({ id, name })
+  form.groupIds.push(id)
+}
+
 /** 提交表单 */
 async function handleSubmit() {
-  if (!formRef.value) return
-  const valid = await formRef.value.validate().catch(() => false)
-  if (!valid) return
-
+  if (!props.visible || !formRef.value || submitting.value) return
   submitting.value = true
   try {
+    const valid = await formRef.value.validate().catch(() => false)
+    if (!valid) return
     if (props.mode === 'create') {
-      // 创建资源
-      const res = await createResource({
-        type: uiStore.currentType,
-        name: form.name,
-        description: form.description || undefined,
-      })
-      // 如果选择了分组，添加到分组
-      for (const gid of form.groupIds) {
-        await groupStore.addResources(gid, [res.id])
+      const data = { name: form.name, description: form.description || undefined }
+      if (!createdResource.value) {
+        createdResource.value = await createResource({ type: formType.value, ...data })
+      } else {
+        await updateResource(createdResource.value.id, data)
       }
+      // 只有最终提交时仍勾选的草稿才写入后端，并立即记录其真实 ID 供重试。
+      for (const draft of [...draftGroups.value]) {
+        if (!form.groupIds.includes(draft.id)) continue
+        const group = await createGroup({ name: draft.name, type: formType.value })
+        form.groupIds = form.groupIds.map((id) => id === draft.id ? group.id : id)
+        draftGroups.value = draftGroups.value.filter((g) => g.id !== draft.id)
+        if (uiStore.currentType === formType.value) groupStore.groups.push(group)
+      }
+      for (const gid of [...linkedGroupIds]) {
+        if (form.groupIds.includes(gid)) continue
+        await groupStore.removeResource(gid, createdResource.value.id)
+        linkedGroupIds.delete(gid)
+      }
+      for (const gid of form.groupIds) {
+        if (linkedGroupIds.has(gid)) continue
+        await groupStore.addResources(gid, [createdResource.value.id])
+        linkedGroupIds.add(gid)
+      }
+      await groupStore.fetchGroups()
       ElMessage.success('创建成功')
     } else {
       // 编辑资源
@@ -94,6 +130,7 @@ async function handleSubmit() {
 
 /** 关闭对话框 */
 function handleClose() {
+  if (submitting.value) return
   emit('update:visible', false)
 }
 </script>
@@ -104,12 +141,15 @@ function handleClose() {
     :title="mode === 'create' ? '新建资源' : '编辑资源'"
     width="480px"
     :close-on-click-modal="false"
-    @update:model-value="emit('update:visible', $event)"
+    :close-on-press-escape="!submitting"
+    :show-close="!submitting"
+    @update:model-value="handleClose"
   >
     <el-form
       ref="formRef"
       :model="form"
       :rules="rules"
+      :disabled="submitting"
       label-position="top"
       class="space-y-4"
     >
@@ -132,12 +172,20 @@ function handleClose() {
 
       <!-- 分组选择（仅创建时展示） -->
       <el-form-item v-if="mode === 'create'" label="分组（可选）">
-        <GroupSelect v-model="form.groupIds" :type="uiStore.currentType" />
+        <GroupSelect
+          v-if="visible"
+          v-model="form.groupIds"
+          :type="formType"
+          :drafts="draftGroups"
+          :locked-group-id="lockedGroupId"
+          :disabled="submitting"
+          @create="addDraftGroup"
+        />
       </el-form-item>
     </el-form>
 
     <template #footer>
-      <el-button @click="handleClose">取消</el-button>
+      <el-button :disabled="submitting" @click="handleClose">取消</el-button>
       <el-button type="primary" :loading="submitting" @click="handleSubmit">
         {{ mode === 'create' ? '创建' : '保存' }}
       </el-button>

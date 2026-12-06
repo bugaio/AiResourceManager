@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
+import type { LocalImportDraft } from '@/types/resource'
 import { ElMessage } from 'element-plus'
 import { fetchResources, importMdConfig, importBegin, importEnd } from '@/api/resource'
 import { parseFrontmatter } from '@/utils/frontmatter'
@@ -35,11 +36,14 @@ const props = defineProps<{
   rootDirName: string
   /** 当前所在分组 ID（'0' 或空表示"全部"，导入后不额外关联分组） */
   groupId?: string
+  draftMode?: boolean
+  existingNames?: string[]
 }>()
 
 const emit = defineEmits<{
   (e: 'update:visible', val: boolean): void
   (e: 'success'): void
+  (e: 'select', drafts: LocalImportDraft[]): void
 }>()
 
 const dialogVisible = computed({
@@ -51,22 +55,26 @@ const loading = ref(false)
 const importing = ref(false)
 const items = ref<ImportItem[]>([])
 
-watch(() => props.visible, async (val) => {
-  if (val) await loadItems()
-  else items.value = []
-})
+let scanSeq = 0
+onBeforeUnmount(() => { scanSeq++ })
+watch(() => [props.visible, props.files, props.existingNames], () => {
+  scanSeq++
+  items.value = []
+  if (props.visible) loadItems()
+}, { immediate: true })
 
 async function loadItems() {
+  const seq = ++scanSeq
+  const draftMode = props.draftMode
+  const names = props.existingNames || []
   loading.value = true
   try {
     const candidates = await scanFiles(props.files)
-    if (candidates.length === 0) {
-      items.value = []
-      return
-    }
-    const existing = await fetchResources({ type: 'mdconfig', page: 1, page_size: 10000 })
-    const existingNames = new Set(existing.list.map(r => r.name))
-    // 同批次内重名也算冲突(后端 (type,name) 唯一)
+    if (seq !== scanSeq || candidates.length === 0) return
+    const existingNames = new Set(draftMode ? names
+      : (await fetchResources({ type: 'mdconfig', page: 1, page_size: 10000 })).list.map(r => r.name))
+    if (seq !== scanSeq) return
+    // 同批次内所有重名项均不可选。
     const seen = new Set<string>()
     const dupInBatch = new Set<string>()
     for (const c of candidates) {
@@ -78,10 +86,11 @@ async function loadItems() {
       return { ...c, conflict, selected: !conflict }
     })
   } catch (e: any) {
+    if (seq !== scanSeq) return
     ElMessage.error(e?.message || '扫描失败')
     items.value = []
   } finally {
-    loading.value = false
+    if (seq === scanSeq) loading.value = false
   }
 }
 
@@ -125,7 +134,14 @@ function handleSelectAll(val: any) {
 }
 
 async function handleImport() {
-  if (checkedItems.value.length === 0) return
+  if (loading.value || importing.value || checkedItems.value.length === 0) return
+  if (props.draftMode) {
+    emit('select', checkedItems.value.map(item => ({
+      type: 'mdconfig', name: item.name, description: item.description, file: item.file,
+    })))
+    dialogVisible.value = false
+    return
+  }
   importing.value = true
   let ok = 0
   const fails: string[] = []
@@ -165,9 +181,12 @@ async function handleImport() {
 <template>
   <el-dialog
     v-model="dialogVisible"
+    :class="{ 'preset-resource-dialog': draftMode }"
     width="560px"
     :close-on-click-modal="false"
     :show-close="!importing"
+    :close-on-press-escape="!importing"
+    append-to-body
   >
     <template #header>
       <div>
@@ -228,9 +247,9 @@ async function handleImport() {
       <el-button
         type="primary"
         :loading="importing"
-        :disabled="checkedItems.length === 0"
+        :disabled="loading || checkedItems.length === 0"
         @click="handleImport"
-      >一键导入{{ checkedItems.length > 0 ? ` (${checkedItems.length})` : '' }}</el-button>
+      >{{ draftMode ? '添加到待选' : '一键导入' }}{{ checkedItems.length > 0 ? ` (${checkedItems.length})` : '' }}</el-button>
     </template>
   </el-dialog>
 </template>

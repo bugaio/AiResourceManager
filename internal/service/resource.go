@@ -78,6 +78,183 @@ func (s *ResourceService) CreatePrivateResource(presetID string, req *model.Crea
 	return s.createResourceInternal(req, &presetID)
 }
 
+type privateCopySource struct {
+	ResourceID string `json:"resource_id"`
+	PresetID   string `json:"preset_id"`
+}
+
+func readPrivateCopySource(metadata string) privateCopySource {
+	var value struct {
+		Source privateCopySource `json:"preset_copy_source"`
+	}
+	if err := json.Unmarshal([]byte(metadata), &value); err != nil {
+		return privateCopySource{}
+	}
+	return value.Source
+}
+
+// CopyPrivateResource 将其他 preset 的私有资源复制到独立路径，不继承部署或关联。
+func (s *ResourceService) CopyPrivateResource(presetID, sourceID string) (*model.Resource, error) {
+	source, err := s.repo.GetResourceByID(sourceID)
+	if err != nil {
+		return nil, model.NewBizError(model.ErrSystemDB, err.Error())
+	}
+	if source == nil {
+		return nil, model.NewBizError(model.ErrResourceNotFound, "来源资源已失效")
+	}
+	if source.OwnerPresetID == nil || *source.OwnerPresetID == "" || *source.OwnerPresetID == presetID || !isValidType(source.Type) {
+		return nil, model.NewBizError(model.ErrPrivateResourceCross, "只能复制其他 preset 的私有资源")
+	}
+	owner, err := s.presetRepo.GetPresetByID(*source.OwnerPresetID)
+	if err != nil || owner == nil {
+		return nil, model.NewBizError(model.ErrPresetNotFound, "来源 preset 已失效")
+	}
+	privateIDs, err := s.presetRepo.ListPrivateResourceIDs(presetID)
+	if err != nil {
+		return nil, model.NewBizError(model.ErrSystemDB, err.Error())
+	}
+	for _, id := range privateIDs {
+		existing, err := s.repo.GetResourceByID(id)
+		if err != nil {
+			return nil, model.NewBizError(model.ErrSystemDB, err.Error())
+		}
+		if existing == nil {
+			continue
+		}
+		origin := readPrivateCopySource(existing.Metadata)
+		if origin.ResourceID == source.ID && origin.PresetID == *source.OwnerPresetID {
+			return nil, model.NewBizError(model.ErrResourceExists, "该来源资源已复制到此 preset: "+source.Name)
+		}
+	}
+	exists, err := s.repo.CheckNameExists(source.Type, source.Name, "", &presetID)
+	if err != nil {
+		return nil, model.NewBizError(model.ErrSystemDB, err.Error())
+	}
+	if exists {
+		return nil, model.NewBizError(model.ErrResourceExists, "同类型下私有资源名称已存在: "+source.Name)
+	}
+	resource, err := s.prepareResourceCopy(source, source.Name, &presetID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.repo.InsertResource(resource); err != nil {
+		return nil, cleanupResourceCopies([]*model.Resource{resource}, model.NewBizError(model.ErrSystemDB, err.Error()))
+	}
+	return resource, nil
+}
+
+// prepareResourceCopy 只准备独立文件，容器复制在文件全部就绪后一次性提交数据库。
+func (s *ResourceService) prepareResourceCopy(source *model.Resource, name string, owner *string) (*model.Resource, error) {
+	if !isValidType(source.Type) {
+		return nil, model.NewBizError(model.ErrParamValidation, "来源资源类型无效: "+source.Type)
+	}
+	var metadata map[string]json.RawMessage
+	if source.Metadata != "" {
+		if err := json.Unmarshal([]byte(source.Metadata), &metadata); err != nil {
+			return nil, model.NewBizError(model.ErrParamValidation, "来源资源 metadata 不是有效对象")
+		}
+	}
+	if metadata == nil {
+		metadata = make(map[string]json.RawMessage)
+	}
+	if owner != nil {
+		if source.OwnerPresetID == nil || *source.OwnerPresetID == "" {
+			return nil, model.NewBizError(model.ErrPrivateResourceCross, "来源不是私有资源")
+		}
+		originJSON, _ := json.Marshal(privateCopySource{ResourceID: source.ID, PresetID: *source.OwnerPresetID})
+		metadata["preset_copy_source"] = originJSON
+	}
+	metadataJSON, _ := json.Marshal(metadata)
+	info, err := os.Lstat(source.Path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || (source.Type == "skill" && !info.IsDir()) || (source.Type != "skill" && !info.Mode().IsRegular()) {
+		return nil, model.NewBizError(model.ErrResourceFileIO, "来源文件不可读取或类型无效: "+source.Name)
+	}
+	resolved, resolveErr := filepath.EvalSymlinks(source.Path)
+	base, baseErr := filepath.EvalSymlinks(s.baseDir)
+	rel, relErr := filepath.Rel(base, resolved)
+	if resolveErr != nil || baseErr != nil || relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, model.NewBizError(model.ErrResourceFileIO, "来源文件不在资源目录内: "+source.Name)
+	}
+	id := util.NewUUID()
+	dst := filepath.Join(s.typeDir(source.Type, owner), id)
+	if source.Type != "skill" {
+		dst += filepath.Ext(source.Path)
+	}
+	// 在创建目录前校验现存祖先，避免类型目录的符号链接把副本写出资源根。
+	ancestor := filepath.Dir(dst)
+	for {
+		_, statErr := os.Lstat(ancestor)
+		if !os.IsNotExist(statErr) {
+			break
+		}
+		ancestor = filepath.Dir(ancestor)
+	}
+	resolvedAncestor, ancestorErr := filepath.EvalSymlinks(ancestor)
+	dstRel, dstErr := filepath.Rel(base, resolvedAncestor)
+	if ancestorErr != nil || dstErr != nil || dstRel == ".." || strings.HasPrefix(dstRel, ".."+string(filepath.Separator)) {
+		return nil, model.NewBizError(model.ErrResourceFileIO, "目标目录不在资源目录内")
+	}
+	suffix, suffixErr := filepath.Rel(ancestor, dst)
+	insideSource, insideErr := filepath.Rel(resolved, filepath.Join(resolvedAncestor, suffix))
+	if source.Type == "skill" && (suffixErr != nil || insideErr != nil || (insideSource != ".." && !strings.HasPrefix(insideSource, ".."+string(filepath.Separator)))) {
+		return nil, model.NewBizError(model.ErrResourceFileIO, "目标目录不能位于来源 Skill 内")
+	}
+	// 先完整复制文件，落库失败或复制中断都清理目标，避免残缺资源。
+	if source.Type == "skill" {
+		err = filepath.Walk(source.Path, func(path string, info os.FileInfo, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if !info.IsDir() && !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
+				return fmt.Errorf("不支持的来源文件: %s", path)
+			}
+			return nil
+		})
+		if err == nil {
+			_, _, err = copyDirRecursive(source.Path, dst)
+		}
+		if err == nil {
+			err = filepath.Walk(source.Path, func(path string, info os.FileInfo, walkErr error) error {
+				if walkErr != nil {
+					return walkErr
+				}
+				if !info.Mode().IsRegular() {
+					return nil
+				}
+				rel, relErr := filepath.Rel(source.Path, path)
+				if relErr != nil {
+					return relErr
+				}
+				return os.Chmod(filepath.Join(dst, rel), info.Mode().Perm())
+			})
+		}
+	} else {
+		_, err = copyFile(source.Path, dst)
+		if err == nil {
+			err = os.Chmod(dst, info.Mode().Perm())
+		}
+	}
+	if err != nil {
+		return nil, cleanupResourceCopies([]*model.Resource{{Path: dst}}, model.NewBizError(model.ErrResourceFileIO, "复制 "+source.Name+" 失败: "+err.Error()))
+	}
+	resource := *source
+	resource.ID, resource.Path, resource.OwnerPresetID = id, dst, owner
+	resource.Name = name
+	resource.CreatedAt, resource.UpdatedAt = timeNow(), timeNow()
+	resource.PresetLinks = nil
+	resource.Metadata = string(metadataJSON)
+	return &resource, nil
+}
+
+func cleanupResourceCopies(resources []*model.Resource, cause error) error {
+	for _, resource := range resources {
+		if err := os.RemoveAll(resource.Path); err != nil {
+			cause = fmt.Errorf("%w；清理副本 %s 失败: %v", cause, resource.Path, err)
+		}
+	}
+	return cause
+}
+
 // createResourceInternal 创建资源的内部实现，ownerPresetID 非 nil 表示私有资源
 func (s *ResourceService) createResourceInternal(req *model.CreateResourceReq, ownerPresetID *string) (*model.Resource, error) {
 	// 校验类型
@@ -90,7 +267,7 @@ func (s *ResourceService) createResourceInternal(req *model.CreateResourceReq, o
 	}
 
 	// 检查名称重复
-	exists, err := s.repo.CheckNameExists(req.Type, req.Name, "")
+	exists, err := s.repo.CheckNameExists(req.Type, req.Name, "", ownerPresetID)
 	if err != nil {
 		return nil, model.NewBizError(model.ErrResourceFileIO, err.Error())
 	}
@@ -170,7 +347,7 @@ func (s *ResourceService) importSkillInternal(name, description, groupID string,
 	}
 
 	// 同类型重名校验(与 CreateResource 一致)
-	exists, err := s.repo.CheckNameExists("skill", name, "")
+	exists, err := s.repo.CheckNameExists("skill", name, "", ownerPresetID)
 	if err != nil {
 		return nil, model.NewBizError(model.ErrResourceFileIO, err.Error())
 	}
@@ -275,7 +452,7 @@ func (s *ResourceService) importMdConfigInternal(name, description, groupID stri
 	}
 
 	// 同类型重名校验(与 CreateResource 一致)
-	exists, err := s.repo.CheckNameExists("mdconfig", name, "")
+	exists, err := s.repo.CheckNameExists("mdconfig", name, "", ownerPresetID)
 	if err != nil {
 		return nil, model.NewBizError(model.ErrResourceFileIO, err.Error())
 	}
@@ -315,6 +492,7 @@ func (s *ResourceService) importMdConfigInternal(name, description, groupID stri
 	}
 	return resource, nil
 }
+
 // 参数 id: 资源 ID
 // 返回: 资源实体、错误信息
 func (s *ResourceService) GetResource(id string) (*model.Resource, error) {
@@ -386,7 +564,7 @@ func (s *ResourceService) UpdateResource(id string, req *model.UpdateResourceReq
 
 	// 名称重复检查
 	if req.Name != nil && *req.Name != r.Name {
-		exists, err := s.repo.CheckNameExists(r.Type, *req.Name, id)
+		exists, err := s.repo.CheckNameExists(r.Type, *req.Name, id, r.OwnerPresetID)
 		if err != nil {
 			return nil, model.NewBizError(model.ErrResourceFileIO, err.Error())
 		}
@@ -427,7 +605,8 @@ func (s *ResourceService) DeleteResource(id string, confirm bool, unlink bool) (
 			"该资源是 preset 的私有资源,请通过 preset 接口删除")
 	}
 
-	// 1. preset 关联拦截（优先于部署拦截）
+	// 两种确认都通过前不得解绑或修改部署，取消后应保持原有状态。
+	var affectedPresets []string
 	if s.presetRepo != nil {
 		links, lErr := s.presetRepo.ListPresetsByResourceID(id)
 		if lErr != nil {
@@ -438,22 +617,8 @@ func (s *ResourceService) DeleteResource(id string, confirm bool, unlink bool) (
 				return model.ResourceDeleteBlockedData{Presets: links},
 					model.NewBizError(model.ErrResourceLockedByPreset, "资源被 preset 管理,需先解除关联")
 			}
-			// unlink=true: 解除全部关联 → 撤销受影响 preset 的部署(让上层 PresetService 处理)
-			affectedPresets := make([]string, 0, len(links))
 			for _, p := range links {
 				affectedPresets = append(affectedPresets, p.ID)
-			}
-			// 解除关联
-			for _, pid := range affectedPresets {
-				if uErr := s.presetRepo.UnlinkResources(pid, []string{id}); uErr != nil {
-					return nil, model.NewBizError(model.ErrSystemDB, uErr.Error())
-				}
-			}
-			// 重新部署受影响的 preset（移除该资源的链接）
-			if s.deploySvc != nil {
-				for _, pid := range affectedPresets {
-					s.deploySvc.SyncPresetDeployments(pid)
-				}
 			}
 		}
 	}
@@ -470,11 +635,15 @@ func (s *ResourceService) DeleteResource(id string, confirm bool, unlink bool) (
 		}, model.NewBizError(model.ErrResourceHasDeploy, "资源存在关联部署，需确认删除")
 	}
 
-	// 级联撤销该资源在所有部署中的链接
-	if s.deploySvc != nil && len(deployments) > 0 {
+	// 先撤销所有目标；任何清理失败都保留源资源和 Preset 关联，允许修复后重试。
+	if len(deployments) > 0 {
+		if s.deploySvc == nil {
+			return nil, model.NewBizError(model.ErrResourceFileIO, "部署服务不可用，无法清理关联部署")
+		}
 		for _, dep := range deployments {
-			// 从该 deployment 中撤销此资源的部署项
-			s.deploySvc.UndeployResourceFromTarget(id, dep.ID, dep.TargetPath, "")
+			if err := s.deploySvc.UndeployResourceFromTarget(id, dep.ID, dep.TargetPath, ""); err != nil {
+				return nil, model.NewBizError(model.ErrResourceFileIO, "撤销资源部署失败: "+err.Error())
+			}
 		}
 	}
 
@@ -482,7 +651,16 @@ func (s *ResourceService) DeleteResource(id string, confirm bool, unlink bool) (
 	if s.watcherSvc != nil {
 		s.watcherSvc.SuppressUUID(id, 5*time.Second)
 	}
-	s.deleteFiles(r.Type, r.Path)
+	if err := s.deleteFiles(r.Type, r.Path); err != nil {
+		return nil, model.NewBizError(model.ErrResourceFileIO, err.Error())
+	}
+
+	// 各 Preset 的部署项已通过上面的公共撤销路径清理，无需再次同步部署。
+	for _, pid := range affectedPresets {
+		if err := s.presetRepo.UnlinkResources(pid, []string{id}); err != nil {
+			return nil, model.NewBizError(model.ErrSystemDB, err.Error())
+		}
+	}
 
 	// 删除数据库记录
 	if err := s.repo.DeleteResource(id); err != nil {
@@ -503,17 +681,27 @@ func (s *ResourceService) DeletePrivateResource(id string) error {
 		return nil
 	}
 
-	deployments, _ := s.repo.GetResourceDeployments(id)
-	if s.deploySvc != nil && len(deployments) > 0 {
+	deployments, err := s.repo.GetResourceDeployments(id)
+	if err != nil {
+		return model.NewBizError(model.ErrSystemDB, err.Error())
+	}
+	if len(deployments) > 0 {
+		if s.deploySvc == nil {
+			return model.NewBizError(model.ErrResourceFileIO, "部署服务不可用，无法清理关联部署")
+		}
 		for _, dep := range deployments {
-			s.deploySvc.UndeployResourceFromTarget(id, dep.ID, dep.TargetPath, "")
+			if err := s.deploySvc.UndeployResourceFromTarget(id, dep.ID, dep.TargetPath, ""); err != nil {
+				return model.NewBizError(model.ErrResourceFileIO, err.Error())
+			}
 		}
 	}
 
 	if s.watcherSvc != nil {
 		s.watcherSvc.SuppressUUID(id, 5*time.Second)
 	}
-	s.deleteFiles(r.Type, r.Path)
+	if err := s.deleteFiles(r.Type, r.Path); err != nil {
+		return model.NewBizError(model.ErrResourceFileIO, err.Error())
+	}
 
 	if err := s.repo.DeleteResource(id); err != nil {
 		return model.NewBizError(model.ErrResourceFileIO, err.Error())
@@ -789,18 +977,17 @@ func (s *ResourceService) createPromptFile(name, uuid string, ownerPresetID *str
 // 参数 resourceType: 资源类型
 // 参数 path: 文件/目录路径
 // 说明: 目标不存在时静默跳过
-func (s *ResourceService) deleteFiles(resourceType, path string) {
+func (s *ResourceService) deleteFiles(resourceType, path string) error {
 	if path == "" {
-		return
+		return nil
 	}
-	switch resourceType {
-	case "skill":
-		// skill path 是目录，整个删除
-		os.RemoveAll(path)
-	default:
-		// agent/config 是单文件
-		os.Remove(path)
+	if resourceType == "skill" {
+		return os.RemoveAll(path)
 	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 // isValidType 检查资源类型是否合法
