@@ -65,6 +65,7 @@ type manifest struct {
 
 // bundle data.json 结构：全部关系数据
 type bundle struct {
+	Folders         []model.GroupFolder        `json:"folders,omitempty"`
 	Resources       []bundleResource           `json:"resources"`
 	Groups          []bundleGroup              `json:"groups"`
 	Presets         []bundlePreset             `json:"presets"`
@@ -85,6 +86,7 @@ type bundleResource struct {
 
 // bundleGroup 导出的分组记录(去掉运行时统计字段)
 type bundleGroup struct {
+	FolderID    string `json:"folder_id,omitempty"`
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	Type        string `json:"type"`
@@ -95,6 +97,8 @@ type bundleGroup struct {
 
 // bundlePreset 导出的 preset 记录(去掉运行时统计字段)
 type bundlePreset struct {
+	SortOrder   int    `json:"sort_order"`
+	FolderID    string `json:"folder_id,omitempty"`
 	ID          string `json:"id"`
 	Name        string `json:"name"`
 	Description string `json:"description"`
@@ -174,6 +178,12 @@ func (s *DataService) Export(targetPath string, clear bool) (*model.ExportResult
 		})
 	}
 
+	folders, err := repo.NewGroupFolderRepo(s.groupRepo).List("")
+	if err != nil {
+		return nil, model.NewBizError(model.ErrDataReadFailed, err.Error())
+	}
+	b.Folders = folders
+
 	// 2. 分组 + group_resource 关联
 	groups, _, err := s.groupRepo.ListGroups("", 1, 1<<30)
 	if err != nil {
@@ -181,6 +191,7 @@ func (s *DataService) Export(targetPath string, clear bool) (*model.ExportResult
 	}
 	for _, g := range groups {
 		b.Groups = append(b.Groups, bundleGroup{
+			FolderID:    g.FolderID,
 			ID:          g.ID,
 			Name:        g.Name,
 			Type:        g.Type,
@@ -203,7 +214,7 @@ func (s *DataService) Export(targetPath string, clear bool) (*model.ExportResult
 		return nil, model.NewBizError(model.ErrDataReadFailed, fmt.Sprintf("查询 preset 失败: %v", err))
 	}
 	for _, p := range presets {
-		b.Presets = append(b.Presets, bundlePreset{ID: p.ID, Name: p.Name, Description: p.Description})
+		b.Presets = append(b.Presets, bundlePreset{ID: p.ID, Name: p.Name, Description: p.Description, FolderID: p.FolderID, SortOrder: p.SortOrder})
 		rids, perr := s.presetRepo.ListPresetResources(p.ID)
 		if perr != nil {
 			return nil, model.NewBizError(model.ErrDataReadFailed, fmt.Sprintf("查询 preset 关联失败: %v", perr))
@@ -259,6 +270,82 @@ func (s *DataService) Import(sourcePath, strategy string) (*model.ImportResult, 
 	if err := readJSON(filepath.Join(sourcePath, "data.json"), &b); err != nil {
 		return nil, model.NewBizError(model.ErrDataReadFailed, fmt.Sprintf("读取 data.json 失败: %v", err))
 	}
+	// 先校验归属，旧备份没有 folders/folder_id 时仍全部落在根目录。
+	folderSources := map[string]bool{}
+	for _, f := range b.Folders {
+		folderSources[f.Type+":"+f.ID] = true
+	}
+	for _, g := range b.Groups {
+		if g.FolderID != "" && !folderSources[g.Type+":"+g.FolderID] {
+			return nil, model.NewBizError(model.ErrDataCorrupted, "分组引用了无效文件夹")
+		}
+	}
+	for _, p := range b.Presets {
+		if p.FolderID != "" && !folderSources["preset:"+p.FolderID] {
+			return nil, model.NewBizError(model.ErrDataCorrupted, "Preset 引用了无效文件夹")
+		}
+	}
+	folderRepo := repo.NewGroupFolderRepo(s.groupRepo)
+	localFolders, err := folderRepo.List("")
+	if err != nil {
+		return nil, err
+	}
+	folderMap := map[string]string{}
+	var restoreOrder []model.FolderSortEntry
+	initiallyEmpty := map[string]bool{}
+	for _, kind := range []string{"skill", "mdconfig", "config", "prompt", "preset"} {
+		empty := true
+		for _, f := range localFolders {
+			if f.Type == kind {
+				empty = false
+			}
+		}
+		if kind == "preset" {
+			list, err := s.presetRepo.ListPresets()
+			if err != nil {
+				return nil, err
+			}
+			empty = empty && len(list) == 0
+		} else {
+			_, total, err := s.groupRepo.ListGroups(kind, 1, 1)
+			if err != nil {
+				return nil, err
+			}
+			empty = empty && total == 0
+		}
+		initiallyEmpty[kind] = empty
+	}
+	for _, f := range b.Folders {
+		id := ""
+		for _, local := range localFolders {
+			if local.Type == f.Type && local.Name == strings.TrimSpace(f.Name) {
+				id = local.ID
+				break
+			}
+		}
+		if id == "" {
+			created, err := folderRepo.Save("", f.Name, f.Type)
+			if err != nil {
+				return nil, err
+			}
+			id = created.ID
+			localFolders = append(localFolders, *created)
+		}
+		folderMap[f.Type+":"+f.ID] = id
+		if strategy == "overwrite" || initiallyEmpty[f.Type] {
+			restoreOrder = append(restoreOrder, model.FolderSortEntry{FolderOrderItem: model.FolderOrderItem{Kind: "folder", ID: id}, Type: f.Type, SortOrder: f.SortOrder})
+		}
+	}
+	for i := range b.Groups {
+		if b.Groups[i].FolderID != "" {
+			b.Groups[i].FolderID = folderMap[b.Groups[i].Type+":"+b.Groups[i].FolderID]
+		}
+	}
+	for i := range b.Presets {
+		if b.Presets[i].FolderID != "" {
+			b.Presets[i].FolderID = folderMap["preset:"+b.Presets[i].FolderID]
+		}
+	}
 	filesDir := filepath.Join(sourcePath, "files")
 
 	result := &model.ImportResult{}
@@ -275,6 +362,9 @@ func (s *DataService) Import(sourcePath, strategy string) (*model.ImportResult, 
 		presetIDMap[p.ID] = newID // newID 为空表示 skip(沿用旧 id 即可)
 		if newID == "" {
 			presetIDMap[p.ID] = p.ID
+		}
+		if newID != "" && (strategy == "overwrite" || initiallyEmpty["preset"]) {
+			restoreOrder = append(restoreOrder, model.FolderSortEntry{FolderOrderItem: model.FolderOrderItem{Kind: "item", ID: newID}, Type: "preset", FolderID: p.FolderID, SortOrder: p.SortOrder})
 		}
 	}
 
@@ -300,6 +390,9 @@ func (s *DataService) Import(sourcePath, strategy string) (*model.ImportResult, 
 		if newID == "" {
 			groupIDMap[g.ID] = g.ID
 		}
+		if newID != "" && (strategy == "overwrite" || initiallyEmpty[g.Type]) {
+			restoreOrder = append(restoreOrder, model.FolderSortEntry{FolderOrderItem: model.FolderOrderItem{Kind: "item", ID: newID}, Type: g.Type, FolderID: g.FolderID, SortOrder: g.SortOrder})
+		}
 	}
 
 	// 4. 重建 group_resource 关联(用映射后的新 id)
@@ -322,6 +415,9 @@ func (s *DataService) Import(sourcePath, strategy string) (*model.ImportResult, 
 		_ = s.presetRepo.LinkResources(pid, []string{rid})
 	}
 
+	if err := folderRepo.RestoreSortOrders(restoreOrder); err != nil {
+		return nil, err
+	}
 	return result, nil
 }
 
@@ -336,7 +432,12 @@ func (s *DataService) importPreset(p bundlePreset, strategy string, result *mode
 			result.Skipped++
 			return "", nil
 		case "overwrite":
-			_ = s.presetRepo.UpdatePreset(p.ID, &p.Name, &p.Description)
+			if err := s.presetRepo.UpdatePreset(p.ID, &p.Name, &p.Description); err != nil {
+				return "", err
+			}
+			if err := repo.NewGroupFolderRepo(s.groupRepo).Move("preset", p.ID, p.FolderID); err != nil {
+				return "", err
+			}
 			result.Overwritten++
 			return p.ID, nil
 		case "keep_both":
@@ -350,7 +451,7 @@ func (s *DataService) importPreset(p bundlePreset, strategy string, result *mode
 	if err != nil {
 		return "", err
 	}
-	np := &model.Preset{ID: p.ID, Name: name, Description: p.Description, CreatedAt: time.Now(), UpdatedAt: time.Now()}
+	np := &model.Preset{ID: p.ID, Name: name, Description: p.Description, FolderID: p.FolderID, CreatedAt: time.Now(), UpdatedAt: time.Now()}
 	if err := s.presetRepo.InsertPreset(np); err != nil {
 		return "", model.NewBizError(model.ErrSystemDB, fmt.Sprintf("插入 preset 失败: %v", err))
 	}
@@ -395,7 +496,7 @@ func (s *DataService) importResource(r bundleResource, filesDir, strategy string
 	}
 
 	// 新增：计算目标路径 → 复制文件 → 插入记录
-	name := s.uniqueResourceName(r.Type, r.Name)
+	name := s.uniqueResourceName(r.Type, r.Name, ownerPresetID)
 	ext := filepath.Ext(r.RelPath)
 	dstPath := s.destPathFor(r.Type, r.ID, ownerPresetID, ext)
 
@@ -431,7 +532,12 @@ func (s *DataService) importGroup(g bundleGroup, strategy string) (string, error
 		case "skip":
 			return "", nil
 		case "overwrite":
-			_ = s.groupRepo.UpdateGroup(g.ID, &g.Name, &g.Description, &g.SortOrder)
+			if err := s.groupRepo.UpdateGroup(g.ID, &g.Name, &g.Description, &g.SortOrder); err != nil {
+				return "", err
+			}
+			if err := repo.NewGroupFolderRepo(s.groupRepo).Move(g.Type, g.ID, g.FolderID); err != nil {
+				return "", err
+			}
 			return g.ID, nil
 		case "keep_both":
 			g.ID = util.NewUUID()
@@ -439,7 +545,7 @@ func (s *DataService) importGroup(g bundleGroup, strategy string) (string, error
 	}
 	name := s.uniqueGroupName(g.Name, g.Type)
 	ng := &model.Group{
-		ID: g.ID, Name: name, Type: g.Type, Color: g.Color, Description: g.Description,
+		ID: g.ID, Name: name, Type: g.Type, Color: g.Color, Description: g.Description, FolderID: g.FolderID,
 		SortOrder: g.SortOrder, CreatedAt: time.Now(), UpdatedAt: time.Now(),
 	}
 	if err := s.groupRepo.InsertGroup(ng); err != nil {
@@ -472,11 +578,11 @@ func (s *DataService) destPathFor(typ, uuid string, ownerPresetID *string, ext s
 	}
 }
 
-// uniqueResourceName 在同类型下生成不冲突的资源名(应用层唯一约束)
-func (s *DataService) uniqueResourceName(typ, name string) string {
+// uniqueResourceName 在同一归属、同类型下生成不冲突的资源名(应用层唯一约束)
+func (s *DataService) uniqueResourceName(typ, name string, ownerPresetID *string) string {
 	candidate := name
 	for i := 1; ; i++ {
-		exists, _ := s.resourceRepo.CheckNameExists(typ, candidate, "")
+		exists, _ := s.resourceRepo.CheckNameExists(typ, candidate, "", ownerPresetID)
 		if !exists {
 			return candidate
 		}

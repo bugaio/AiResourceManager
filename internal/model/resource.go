@@ -5,24 +5,25 @@ import "time"
 
 // Resource 资源实体，对应数据库 resource 表
 type Resource struct {
-	ID            string    `json:"id"`              // UUID 主键
-	Name          string    `json:"name"`            // 资源名称
-	Type          string    `json:"type"`            // 资源类型: skill/agent/config/prompt
-	Path          string    `json:"path"`            // 文件系统路径
-	Description   string    `json:"description"`     // 资源描述
-	Metadata      string    `json:"metadata"`        // 扩展元数据 JSON
-	CreatedAt     time.Time `json:"created_at"`      // 创建时间
-	UpdatedAt     time.Time `json:"updated_at"`      // 更新时间
-	OwnerPresetID *string   `json:"owner_preset_id"` // 非 nil 表示该资源是某 preset 的私有资源
+	ID            string           `json:"id"`                     // UUID 主键
+	Name          string           `json:"name"`                   // 资源名称
+	Type          string           `json:"type"`                   // 资源类型: skill/agent/config/prompt
+	Path          string           `json:"path"`                   // 文件系统路径
+	Description   string           `json:"description"`            // 资源描述
+	Metadata      string           `json:"metadata"`               // 扩展元数据 JSON
+	CreatedAt     time.Time        `json:"created_at"`             // 创建时间
+	UpdatedAt     time.Time        `json:"updated_at"`             // 更新时间
+	OwnerPresetID *string          `json:"owner_preset_id"`        // 非 nil 表示该资源是某 preset 的私有资源
 	PresetLinks   []PresetLinkInfo `json:"preset_links,omitempty"` // 关联此资源的 preset 列表（list 接口填充，用于显示关联标识）
 }
 
 // CreateResourceReq 创建资源请求
 type CreateResourceReq struct {
-	Type        string `json:"type" binding:"required"`        // 资源类型: skill/agent/config/prompt
-	Name        string `json:"name" binding:"required"`        // 资源名称
-	Description string `json:"description"`                    // 资源描述（可选）
-	GroupID     string `json:"group_id"`                       // 所属分组 ID（可选）
+	Type             string `json:"type" binding:"required"` // 资源类型: skill/agent/config/prompt
+	Name             string `json:"name" binding:"required"` // 资源名称
+	Description      string `json:"description"`             // 资源描述（可选）
+	GroupID          string `json:"group_id"`                // 所属分组 ID（可选）
+	SourceResourceID string `json:"source_resource_id"`      // 复制其他 preset 的私有资源（仅私有创建接口使用）
 }
 
 // UpdateResourceReq 更新资源元数据请求
@@ -38,8 +39,8 @@ type UpdateContentReq struct {
 
 // BatchDeleteReq 批量删除请求
 type BatchDeleteReq struct {
-	IDs     []string `json:"ids" binding:"required"`     // 资源 ID 列表
-	Confirm bool     `json:"confirm"`                    // 是否确认级联删除
+	IDs     []string `json:"ids" binding:"required"` // 资源 ID 列表
+	Confirm bool     `json:"confirm"`                // 是否确认级联删除
 }
 
 // ResourceListResp 资源列表分页响应

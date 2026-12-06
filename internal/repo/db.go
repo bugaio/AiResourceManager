@@ -14,6 +14,8 @@ import (
 type DB struct {
 	Conn *sql.DB
 	mu   sync.RWMutex
+	// ponytail: 分类操作共用一把锁；清理服务会重入 mu，不能复用数据库写锁。
+	folderMu sync.Mutex
 }
 
 // NewDB 创建并初始化 SQLite 数据库连接

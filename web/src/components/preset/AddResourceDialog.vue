@@ -2,15 +2,17 @@
 /** 为 Preset 添加资源：左右分栏 — 左侧按类型切换已有全局资源 + 本次新增的私有卡片，底部「新增私有」弹出独立对话框，右侧汇总 4 种类型的已选清单 */
 import { ref, computed, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { fetchResources } from '@/api/resource'
+import { fetchResources, importBegin, importEnd } from '@/api/resource'
 import {
   linkResources,
   listPresetResources,
   createPrivateResource,
+  importPrivateSkill,
+  importPrivateMdConfig,
   checkPresetConfigConflicts,
   type PresetConfigConflict,
 } from '@/api/preset'
-import type { Resource, ResourceType } from '@/types/resource'
+import type { LocalImportDraft, Resource, ResourceType } from '@/types/resource'
 import CreatePrivateResourceDialog from './CreatePrivateResourceDialog.vue'
 import ConfigConflictDialog from './ConfigConflictDialog.vue'
 
@@ -26,7 +28,7 @@ const emit = defineEmits<{
 
 const dialogVisible = computed({
   get: () => props.visible,
-  set: (val) => emit('update:visible', val),
+  set: (val) => { if (!submitting.value) emit('update:visible', val) },
 })
 
 const TABS: { label: string; value: ResourceType }[] = [
@@ -44,6 +46,9 @@ interface DraftPrivate {
   type: ResourceType
   name: string
   description: string
+  sourceResourceId?: string
+  sourcePresetName?: string
+  localImport?: LocalImportDraft
 }
 
 const currentType = ref<ResourceType>('skill')
@@ -78,6 +83,14 @@ const conflictList = ref<PresetConfigConflict[]>([])
 /** 控制「新增私有」弹窗的当前类型；null = 关闭 */
 const privateFormType = ref<ResourceType | null>(null)
 
+const privateImportNames = computed(() => {
+  const type = privateFormType.value
+  return [
+    ...existingResources.value.filter(r => r.owner_preset_id === props.presetID && r.type === type),
+    ...draftPrivates.value.filter(d => d.type === type),
+  ].map(r => r.name)
+})
+
 /** 生成本地临时 ID */
 let draftSeq = 0
 function nextTempId() {
@@ -85,57 +98,71 @@ function nextTempId() {
   return `__draft_${Date.now()}_${draftSeq}`
 }
 
+let sessionSeq = 0
+let globalRequestSeq = 0
 /** 加载当前 type 的全局资源（按 type 独立缓存，切换 tab 保留） */
 async function loadGlobal() {
+  if (!props.visible) return
+  const seq = ++globalRequestSeq
+  const session = sessionSeq
+  const type = currentType.value
   loading.value = true
   try {
     const resp = await fetchResources({
-      type: currentType.value,
+      type,
       page: 1,
       page_size: 1000,
-      search: searchInputs.value[currentType.value].trim() || undefined,
+      search: searchInputs.value[type].trim() || undefined,
     })
-    globalLists.value[currentType.value] = resp.list || []
+    if (seq === globalRequestSeq && session === sessionSeq) globalLists.value[type] = resp.list || []
   } catch (e: any) {
+    if (seq !== globalRequestSeq || session !== sessionSeq) return
     ElMessage.error(e?.message || '加载失败')
-    globalLists.value[currentType.value] = []
+    globalLists.value[type] = []
   } finally {
-    loading.value = false
+    if (seq === globalRequestSeq && session === sessionSeq) loading.value = false
   }
 }
 
 /** 加载 preset 已有资源（用于回显 + 禁用重复选择） */
 async function loadExisting() {
+  const session = sessionSeq
+  const presetID = props.presetID
   try {
-    const list = await listPresetResources(props.presetID)
-    const ids = new Set<string>()
-    for (const r of list || []) ids.add(r.id)
-    existingResourceIds.value = ids
+    const list = await listPresetResources(presetID)
+    if (session !== sessionSeq) return
+    existingResourceIds.value = new Set((list || []).map(r => r.id))
     existingResources.value = list || []
   } catch (_e) {
+    if (session !== sessionSeq) return
     existingResourceIds.value = new Set()
     existingResources.value = []
   }
 }
 
-watch(
-  () => props.visible,
-  (val) => {
-    if (val) {
-      currentType.value = 'skill'
-      searchInputs.value = { skill: '', mdconfig: '', config: '', prompt: '' }
-      for (const t of ALL_TYPES) {
-        globalLists.value[t] = []
-        checkedGlobalIds.value[t] = new Set()
-      }
-      draftPrivates.value = []
-      checkedDraftIds.value = new Set()
-      privateFormType.value = null
-      loadGlobal()
-      loadExisting()
-    }
-  },
-)
+function resetSession() {
+  currentType.value = 'skill'
+  searchInputs.value = { skill: '', mdconfig: '', config: '', prompt: '' }
+  for (const t of ALL_TYPES) {
+    globalLists.value[t] = []
+    checkedGlobalIds.value[t] = new Set()
+  }
+  draftPrivates.value = []
+  checkedDraftIds.value = new Set()
+  existingResources.value = []
+  existingResourceIds.value = new Set()
+  privateFormType.value = null
+  conflictVisible.value = false
+  if (props.visible) {
+    loadGlobal()
+    loadExisting()
+  }
+}
+watch(() => [props.visible, props.presetID], () => {
+  sessionSeq++
+  privateFormType.value = null
+  if (!submitting.value) resetSession()
+}, { immediate: true, flush: 'sync' })
 
 watch(currentType, () => {
   loadGlobal()
@@ -244,12 +271,15 @@ function handleAddPrivate() {
 }
 
 /** 私有资源弹窗保存：仅加一条临时记录，并自动选中（不调后端） */
-function handlePrivateSaved(payload: { type: ResourceType; name: string; description: string }) {
+function handlePrivateSaved(payload: Omit<DraftPrivate, 'tempId'>) {
   const draft: DraftPrivate = {
     tempId: nextTempId(),
     type: payload.type,
     name: payload.name,
     description: payload.description,
+    sourceResourceId: payload.sourceResourceId,
+    sourcePresetName: payload.sourcePresetName,
+    localImport: payload.localImport,
   }
   draftPrivates.value.push(draft)
   const next = new Set(checkedDraftIds.value)
@@ -258,48 +288,95 @@ function handlePrivateSaved(payload: { type: ResourceType; name: string; descrip
   privateFormType.value = null
 }
 
-/** 提交：先真正创建已选私有资源（建文件+落库），再 link 已勾选的全局资源 */
+function handleCopiesSelected(resources: (Resource & { sourcePresetName: string })[]) {
+  for (const r of resources) {
+    if (draftPrivates.value.some((d) => d.sourceResourceId === r.id)) continue
+    handlePrivateSaved({ type: r.type, name: r.name, description: r.description || '', sourceResourceId: r.id, sourcePresetName: r.sourcePresetName })
+  }
+}
+
+function handleImportsSelected(drafts: LocalImportDraft[]) {
+  for (const draft of drafts) {
+    handlePrivateSaved({ type: draft.type, name: draft.name, description: draft.description, localImport: draft })
+  }
+}
+
+/** 成功项立即从待提交集合消费，部分失败后重试只处理剩余项。 */
 async function handleConfirm() {
+  if (submitting.value) return
   if (totalSelected.value === 0) {
     ElMessage.warning('请至少选择或新建一个资源')
     return
   }
+  const drafts = [...selectedDrafts.value]
+  const globals = [...selectedGlobalResources.value]
+  const presetID = props.presetID
+  const session = sessionSeq
+  let importLocked = false
+  let completed = 0
+  let currentName = ''
   submitting.value = true
   try {
-    // 0. 关联前先做 config 冲突预检：待关联的全局 config 与 preset 已有 config 不得冲突
-    //    （私有草稿内容为空，不可能冲突，无需检测）
-    const globalConfigIds = selectedGlobalResources.value
-      .filter((r) => r.type === 'config')
-      .map((r) => r.id)
-    if (globalConfigIds.length > 0) {
-      const res = await checkPresetConfigConflicts(props.presetID, globalConfigIds)
+    // 重新读取目标，名称检查只覆盖目标私有资源，与全局名称作用域保持一致。
+    const existing = await listPresetResources(presetID)
+    const names = new Set(existing.filter((r) => r.owner_preset_id === presetID).map((r) => `${r.type}\0${r.name}`))
+    for (const d of drafts) {
+      const key = `${d.type}\0${d.name}`
+      if (names.has(key)) throw new Error(`同类型私有资源名称冲突：${d.name}${d.sourcePresetName ? `（来源：${d.sourcePresetName}）` : ''}，请取消冲突项后重试`)
+      names.add(key)
+    }
+    const configIds = [
+      ...globals.filter((r) => r.type === 'config').map((r) => r.id),
+      ...drafts.filter((d) => d.type === 'config' && d.sourceResourceId).map((d) => d.sourceResourceId!),
+    ]
+    if (configIds.length > 0) {
+      const res = await checkPresetConfigConflicts(presetID, configIds)
       if (res.has_conflict) {
         conflictList.value = res.conflicts
         conflictVisible.value = true
-        submitting.value = false
         return
       }
     }
-    // 1. 真正创建已选中的私有资源草稿
-    for (const d of selectedDrafts.value) {
-      await createPrivateResource(props.presetID, {
-        type: d.type,
-        name: d.name,
-        description: d.description || undefined,
-      })
+    if (drafts.some(d => d.localImport)) {
+      await importBegin().catch(() => {})
+      importLocked = true
     }
-    // 2. link 已勾选的全局资源
-    const ids = selectedGlobalResources.value.map((r) => r.id)
+    for (const d of drafts) {
+      currentName = `${d.name}${d.sourcePresetName ? `（来源：${d.sourcePresetName}）` : ''}`
+      const local = d.localImport
+      const created = local?.type === 'skill' ? await importPrivateSkill(presetID, local)
+        : local?.type === 'mdconfig' ? await importPrivateMdConfig(presetID, local)
+        : await createPrivateResource(presetID, {
+          type: d.type, name: d.name, description: d.description || undefined,
+          source_resource_id: d.sourceResourceId,
+        })
+      if (session === sessionSeq) {
+        removeDraft(d.tempId)
+        existingResources.value.push(created)
+        existingResourceIds.value.add(created.id)
+      }
+      completed++
+    }
+    const ids = globals.map((r) => r.id)
     if (ids.length > 0) {
-      await linkResources(props.presetID, ids)
+      currentName = '全局资源关联'
+      await linkResources(presetID, ids)
+      if (session === sessionSeq) for (const r of globals) removeGlobal(r.id)
+      completed += ids.length
     }
-    ElMessage.success(`成功添加 ${totalSelected.value} 个资源`)
+    ElMessage.success(`成功添加 ${completed} 个资源`)
     emit('success')
-    emit('update:visible', false)
+    if (session === sessionSeq) emit('update:visible', false)
   } catch (e: any) {
-    ElMessage.error(e?.message || '添加失败')
+    if (completed > 0) {
+      emit('success')
+      if (session === sessionSeq) await loadExisting()
+    }
+    ElMessage.error(`${completed > 0 ? `已成功添加 ${completed} 个，剩余项保留待重试。` : ''}${currentName ? `${currentName}：` : ''}${e?.message || '添加失败'}`)
   } finally {
+    if (importLocked) await importEnd().catch(() => {})
     submitting.value = false
+    if (session !== sessionSeq) resetSession()
   }
 }
 </script>
@@ -307,11 +384,14 @@ async function handleConfirm() {
 <template>
   <el-dialog
     v-model="dialogVisible"
+    class="preset-resource-dialog"
     title="添加资源到 Preset"
     width="860px"
     :close-on-click-modal="false"
+    :close-on-press-escape="!submitting"
+    :show-close="!submitting"
   >
-    <div class="flex gap-4 h-[480px]">
+    <fieldset :disabled="submitting" class="flex gap-4 h-[480px] min-w-0" :class="{ 'pointer-events-none': submitting }">
       <!-- 左侧 -->
       <div class="flex-1 min-w-0 flex flex-col border border-gray-200 dark:border-gray-700 rounded">
         <!-- type tab -->
@@ -353,8 +433,9 @@ async function handleConfirm() {
               <div class="flex-1 min-w-0">
                 <div class="text-sm text-gray-800 dark:text-gray-100 truncate flex items-center gap-1">
                   {{ d.name }}
-                  <span class="text-[10px] px-1 rounded bg-blue-200 dark:bg-blue-800 text-blue-700 dark:text-blue-200 shrink-0">私有·待创建</span>
+                  <span class="text-[10px] px-1 rounded bg-blue-200 dark:bg-blue-800 text-blue-700 dark:text-blue-200 shrink-0">私有·{{ d.localImport ? '待导入' : d.sourceResourceId ? '待复制' : '待创建' }}</span>
                 </div>
+                <div v-if="d.sourcePresetName" class="text-xs text-gray-400 truncate">来源：{{ d.sourcePresetName }}</div>
                 <div v-if="d.description" class="text-xs text-gray-400 truncate">{{ d.description }}</div>
               </div>
               <button
@@ -484,6 +565,7 @@ async function handleConfirm() {
                 class="text-[10px] px-1 rounded bg-blue-200 dark:bg-blue-800 text-blue-700 dark:text-blue-200 mr-1"
               >{{ d.type }}·私有</span>
               <span class="text-xs text-gray-700 dark:text-gray-200 truncate">{{ d.name }}</span>
+              <div v-if="d.sourcePresetName" class="text-xs text-gray-400 truncate">来源：{{ d.sourcePresetName }}</div>
             </div>
             <button
               class="text-gray-400 hover:text-red-500 text-xs"
@@ -493,15 +575,20 @@ async function handleConfirm() {
           </div>
         </div>
       </div>
-    </div>
+    </fieldset>
 
     <!-- 「新增私有」对话框（4 种类型统一：名称 + 描述，仅暂存不落库） -->
     <CreatePrivateResourceDialog
       v-if="privateFormType !== null"
       :visible="privateFormType !== null"
       :type="privateFormType"
+      :preset-i-d="presetID"
+      :excluded-source-ids="draftPrivates.flatMap((d) => d.sourceResourceId ? [d.sourceResourceId] : [])"
+      :existing-names="privateImportNames"
       @update:visible="(val) => { if (!val) privateFormType = null }"
       @save="handlePrivateSaved"
+      @copy="handleCopiesSelected"
+      @import="handleImportsSelected"
     />
 
     <!-- Config 冲突提示弹窗 -->
@@ -512,7 +599,7 @@ async function handleConfirm() {
     />
 
     <template #footer>
-      <el-button @click="dialogVisible = false">取消</el-button>
+      <el-button :disabled="submitting" @click="dialogVisible = false">取消</el-button>
       <el-button
         type="primary"
         :loading="submitting"

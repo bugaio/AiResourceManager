@@ -59,6 +59,13 @@ export const usePresetStore = defineStore('preset', () => {
     return p
   }
 
+  async function copyPreset(id: string, data?: Parameters<typeof presetApi.copyPreset>[1]) {
+    const preset = await presetApi.copyPreset(id, data)
+    await fetchPresets()
+    if (!presets.value.some((p) => p.id === preset.id)) presets.value.unshift(preset)
+    return preset
+  }
+
   /** 更新 preset */
   async function updatePreset(id: string, data: { name?: string; description?: string }) {
     await presetApi.updatePreset(id, data)
@@ -108,6 +115,7 @@ export const usePresetStore = defineStore('preset', () => {
     selectPreset,
     loadCurrentResources,
     createPreset,
+    copyPreset,
     updatePreset,
     deletePreset,
     linkResources,

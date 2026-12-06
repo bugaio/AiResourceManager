@@ -24,14 +24,94 @@ func NewPresetRepo(db *DB) *PresetRepo {
 func (r *PresetRepo) InsertPreset(p *model.Preset) error {
 	r.db.Lock()
 	defer r.db.Unlock()
-	_, err := r.db.Conn.Exec(
-		`INSERT INTO preset (id, name, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
-		p.ID, p.Name, p.Description, p.CreatedAt, p.UpdatedAt,
+	if err := validateGroupFolder(r.db.Conn, p.FolderID, "preset"); err != nil {
+		return err
+	}
+	order, err := nextFolderOrder(r.db.Conn, "preset", p.FolderID)
+	if err != nil {
+		return err
+	}
+	p.SortOrder = order
+	_, err = r.db.Conn.Exec(
+		`INSERT INTO preset (id, name, description, created_at, updated_at, folder_id, sort_order) VALUES (?, ?, ?, ?, ?, NULLIF(?, ''), ?)`,
+		p.ID, p.Name, p.Description, p.CreatedAt, p.UpdatedAt, p.FolderID, p.SortOrder,
 	)
 	if err != nil {
 		return fmt.Errorf("插入 preset 失败: %w", err)
 	}
 	return nil
+}
+
+// InsertPresetCopy 私有资源写新记录，全局资源只写新关联；所有写入在一个事务内。
+func (r *PresetRepo) InsertPresetCopy(source *model.Preset, target *model.Preset, private, copies, linked []*model.Resource, subset ...bool) error {
+	r.db.Lock()
+	defer r.db.Unlock()
+	tx, err := r.db.Conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var count int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM preset WHERE id = ? AND name = ?`, source.ID, source.Name).Scan(&count); err != nil {
+		return err
+	}
+	if count != 1 {
+		return model.NewBizError(model.ErrPresetNotFound, "来源 preset 已失效或改变")
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM preset WHERE name = ?`, target.Name).Scan(&count); err != nil {
+		return err
+	}
+	if count > 0 {
+		return model.NewBizError(model.ErrPresetDuplicateName, "preset 名称已存在: "+target.Name)
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM resource WHERE owner_preset_id = ?`, source.ID).Scan(&count); err != nil {
+		return err
+	}
+	if (len(subset) == 0 || !subset[0]) && count != len(private) {
+		return fmt.Errorf("来源 preset 私有资源已改变，请重试")
+	}
+	for _, resource := range private {
+		if err := validateCopySource(tx, resource, &source.ID); err != nil {
+			return err
+		}
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM preset_resource WHERE preset_id = ?`, source.ID).Scan(&count); err != nil {
+		return err
+	}
+	if (len(subset) == 0 || !subset[0]) && count != len(linked) {
+		return fmt.Errorf("来源 preset 关联已改变，请重试")
+	}
+	for _, resource := range linked {
+		if err := validateCopySource(tx, resource, nil); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM preset_resource WHERE preset_id = ? AND resource_id = ?`, source.ID, resource.ID).Scan(&count); err != nil {
+			return err
+		}
+		if count != 1 {
+			return fmt.Errorf("来源 preset 关联已改变: %s", resource.Name)
+		}
+	}
+	if err := tx.QueryRow(`SELECT COALESCE(folder_id, '') FROM preset WHERE id = ?`, source.ID).Scan(&target.FolderID); err != nil {
+		return err
+	}
+	target.SortOrder, err = nextFolderOrder(tx, "preset", target.FolderID)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO preset (id, name, description, created_at, updated_at, folder_id, sort_order) VALUES (?, ?, ?, ?, ?, NULLIF(?, ''), ?)`,
+		target.ID, target.Name, target.Description, target.CreatedAt, target.UpdatedAt, target.FolderID, target.SortOrder); err != nil {
+		return err
+	}
+	if err := insertCopiedResources(tx, copies); err != nil {
+		return err
+	}
+	for _, resource := range linked {
+		if _, err := tx.Exec(`INSERT INTO preset_resource (preset_id, resource_id, created_at) VALUES (?, ?, ?)`, target.ID, resource.ID, target.CreatedAt); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // GetPresetByID 根据 ID 查询 preset
@@ -40,8 +120,8 @@ func (r *PresetRepo) GetPresetByID(id string) (*model.Preset, error) {
 	defer r.db.RUnlock()
 	p := &model.Preset{}
 	err := r.db.Conn.QueryRow(
-		`SELECT id, name, description, created_at, updated_at FROM preset WHERE id = ?`, id,
-	).Scan(&p.ID, &p.Name, &p.Description, &p.CreatedAt, &p.UpdatedAt)
+		`SELECT id, name, description, created_at, updated_at, COALESCE(folder_id, ''), sort_order FROM preset WHERE id = ?`, id,
+	).Scan(&p.ID, &p.Name, &p.Description, &p.CreatedAt, &p.UpdatedAt, &p.FolderID, &p.SortOrder)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -56,7 +136,7 @@ func (r *PresetRepo) ListPresets() ([]model.Preset, error) {
 	r.db.RLock()
 	defer r.db.RUnlock()
 	rows, err := r.db.Conn.Query(
-		`SELECT id, name, description, created_at, updated_at FROM preset ORDER BY created_at DESC`,
+		`SELECT id, name, description, created_at, updated_at, COALESCE(folder_id, ''), sort_order FROM preset ORDER BY sort_order, created_at DESC, id`,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("查询 preset 列表失败: %w", err)
@@ -65,7 +145,7 @@ func (r *PresetRepo) ListPresets() ([]model.Preset, error) {
 	var list []model.Preset
 	for rows.Next() {
 		var p model.Preset
-		if err := rows.Scan(&p.ID, &p.Name, &p.Description, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.Name, &p.Description, &p.CreatedAt, &p.UpdatedAt, &p.FolderID, &p.SortOrder); err != nil {
 			return nil, fmt.Errorf("扫描 preset 行失败: %w", err)
 		}
 		list = append(list, p)

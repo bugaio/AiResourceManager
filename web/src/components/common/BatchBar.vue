@@ -1,12 +1,10 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { useSelectionStore } from '@/stores/selection'
 import { useGroupStore } from '@/stores/group'
 import { useResourceStore } from '@/stores/resource'
-import { useDeployStore } from '@/stores/deploy'
 import { useUiStore } from '@/stores/ui'
-import { batchDelete } from '@/api/resource'
 import type { ResourceType } from '@/types/resource'
 
 /** 批量操作栏 — 选中资源后底部显示
@@ -22,11 +20,11 @@ const props = defineProps<{
 const selectionStore = useSelectionStore()
 const resourceStore = useResourceStore()
 const groupStore = useGroupStore()
-const deployStore = useDeployStore()
 const uiStore = useUiStore()
 
 const emit = defineEmits<{
   (e: 'batch-deploy'): void
+  (e: 'batch-delete'): void
 }>()
 
 const movePopoverVisible = ref(false)
@@ -44,7 +42,6 @@ const isAllGroup = computed(() =>
 )
 
 const groupButtonLabel = computed(() => (isAllGroup.value ? '关联到分组' : '关联到其他分组'))
-const deleteButtonLabel = computed(() => (isAllGroup.value ? '批量删除' : '从分组移除'))
 
 /** 可选目标分组(自己 type 是当前 type 时排除当前分组) */
 const availableGroups = computed(() => {
@@ -54,36 +51,21 @@ const availableGroups = computed(() => {
   return groupStore.groups.filter((g) => g.id !== resourceStore.currentGroupId)
 })
 
-/** 批量删除(带确认) */
-async function handleBatchDelete() {
+/** 删除交给面板，复用单项删除的关联风险确认。 */
+function handleBatchDelete() {
+  emit('batch-delete')
+}
+
+async function handleRemoveFromGroup() {
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return
-
-  if (isAllGroup.value) {
-    try {
-      await ElMessageBox.confirm(
-        `确定要删除选中的 ${ids.length} 个资源吗？`,
-        '确认删除',
-        { confirmButtonText: '确定删除', cancelButtonText: '取消', type: 'warning' }
-      )
-      await batchDelete(ids, true)
-      ElMessage.success('批量删除成功')
-      selectionStore.clearForType(props.type)
-      if (isCurrentType.value) {
-        resourceStore.fetchResources()
-        deployStore.fetchTargets()
-        groupStore.fetchGroups()
-      }
-    } catch (_e) {}
-  } else {
-    try {
-      await groupStore.removeResources(resourceStore.currentGroupId, ids)
-      ElMessage.success('已从分组移除')
-      selectionStore.clearForType(props.type)
-      resourceStore.fetchResources()
-    } catch (e: any) {
-      ElMessage.error(e?.message || '移除失败')
-    }
+  try {
+    await groupStore.removeResources(resourceStore.states[props.type].currentGroupId, ids)
+    ElMessage.success('已从分组移除')
+    selectionStore.clearForType(props.type)
+    resourceStore.fetchResources(props.type)
+  } catch (e: any) {
+    ElMessage.error(e?.message || '移除失败')
   }
 }
 
@@ -114,9 +96,9 @@ function handleCancel() {
   <Transition name="batch-bar">
     <div
       v-if="selectedCount > 0"
-      class="w-full max-w-xl mx-auto
+      class="w-full max-w-3xl mx-auto
              bg-blue-50 dark:bg-blue-900/20 rounded-lg p-3 px-5
-             flex items-center gap-4 shadow-lg border border-blue-200 dark:border-blue-800"
+             flex flex-wrap items-center gap-4 shadow-lg border border-blue-200 dark:border-blue-800"
     >
       <span class="text-sm text-blue-700 dark:text-blue-300">
         已选择 {{ selectedCount }} 项
@@ -146,7 +128,8 @@ function handleCancel() {
           </p>
         </div>
       </el-popover>
-      <el-button type="danger" size="small" @click="handleBatchDelete">{{ deleteButtonLabel }}</el-button>
+      <el-button v-if="!isAllGroup" size="small" @click="handleRemoveFromGroup">从分组移除</el-button>
+      <el-button type="danger" size="small" @click="handleBatchDelete">批量删除</el-button>
       <el-button size="small" @click="handleCancel">取消选择</el-button>
     </div>
   </Transition>

@@ -108,6 +108,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 	// 创建分组服务
 	groupRepo := repo.NewGroupRepo(database)
 	groupSvc := service.NewGroupService(groupRepo, hub, logger)
+	groupSvc.SetResourceService(resourceSvc)
 	groupHandler := handler.NewGroupHandler(groupSvc)
 
 	// 创建部署服务
@@ -149,6 +150,8 @@ func runServe(cmd *cobra.Command, args []string) error {
 
 	// 创建并启动服务（传入嵌入的静态资源）
 	srv := server.New(cfg, healthHandler, wsHandler, resourceHandler, groupHandler, aliasHandler, deployHandler, dataHandler, presetHandler, pathGroupHandler, logger, EmbeddedFS)
+	folderRepo := repo.NewGroupFolderRepo(groupRepo)
+	handler.RegisterGroupFolderRoutes(srv.Router().Group("/api/v1"), folderRepo, service.NewGroupFolderService(folderRepo, groupSvc, presetSvc))
 	addr := ":" + strconv.Itoa(cfg.Port)
 
 	httpServer := &http.Server{

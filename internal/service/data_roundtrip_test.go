@@ -122,6 +122,122 @@ func TestExportImportRoundTrip(t *testing.T) {
 	}
 }
 
+func TestResourceNamesScopedByOwner(t *testing.T) {
+	for _, tc := range []struct {
+		name, typ  string
+		importFile bool
+	}{
+		{"create_skill", "skill", false},
+		{"create_mdconfig", "mdconfig", false},
+		{"create_config", "config", false},
+		{"create_prompt", "prompt", false},
+		{"import_skill", "skill", true},
+		{"import_mdconfig", "mdconfig", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, _, _, base := setupDataTest(t)
+			svc := NewResourceService(res, base)
+			create := func(owner, name string) (*model.Resource, error) {
+				if tc.importFile {
+					if tc.typ == "skill" {
+						files := []ImportedSkillFile{{RelPath: "SKILL.md", Data: []byte("# skill")}}
+						if owner == "" {
+							return svc.ImportSkill(name, "", "", files)
+						}
+						return svc.ImportPrivateSkill(owner, name, "", files)
+					}
+					if owner == "" {
+						return svc.ImportMdConfig(name, "", "", []byte("# config"))
+					}
+					return svc.ImportPrivateMdConfig(owner, name, "", []byte("# config"))
+				}
+				req := &model.CreateResourceReq{Type: tc.typ, Name: name}
+				if owner == "" {
+					return svc.CreateResource(req)
+				}
+				return svc.CreatePrivateResource(owner, req)
+			}
+			for _, owner := range []string{"p1", "p2", ""} {
+				r, err := create(owner, "shared")
+				if err != nil {
+					t.Fatalf("owner %q should allow shared name: %v", owner, err)
+				}
+				if _, err := create(owner, "shared"); err == nil {
+					t.Fatalf("owner %q allowed duplicate creation", owner)
+				} else if biz, ok := err.(*model.BizError); !ok || biz.Code != model.ErrResourceExists {
+					t.Fatalf("unexpected duplicate error: %v", err)
+				}
+				other, err := create(owner, "other")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := svc.UpdateResource(other.ID, &model.UpdateResourceReq{Name: &r.Name}); err == nil {
+					t.Fatalf("owner %q allowed duplicate rename", owner)
+				}
+				newName := "renamed"
+				if _, err := svc.UpdateResource(other.ID, &model.UpdateResourceReq{Name: &newName}); err != nil {
+					t.Fatalf("owner %q should allow rename across scopes: %v", owner, err)
+				}
+			}
+		})
+	}
+}
+
+func TestImportPreservesNamesAcrossOwners(t *testing.T) {
+	srcRes, srcGrp, srcPre, srcBase := setupDataTest(t)
+	srcSvc := NewDataService(srcRes, srcGrp, srcPre, srcBase)
+	for _, owner := range []string{"p1", "p2", ""} {
+		var ownerID *string
+		if owner != "" {
+			if err := srcPre.InsertPreset(&model.Preset{ID: owner, Name: owner}); err != nil {
+				t.Fatal(err)
+			}
+			ownerID = &owner
+		}
+		id := "skill-" + owner
+		dir := filepath.Join(srcBase, "skills", id)
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("# shared"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := srcRes.InsertResource(&model.Resource{ID: id, Name: "shared", Type: "skill", Path: dir, Metadata: "{}", OwnerPresetID: ownerID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exportDir := filepath.Join(t.TempDir(), "export")
+	if _, err := srcSvc.Export(exportDir, false); err != nil {
+		t.Fatal(err)
+	}
+	dstRes, dstGrp, dstPre, dstBase := setupDataTest(t)
+	dstSvc := NewDataService(dstRes, dstGrp, dstPre, dstBase)
+	for round := 1; round <= 2; round++ {
+		if _, err := dstSvc.Import(exportDir, "keep_both"); err != nil {
+			t.Fatal(err)
+		}
+		resources, total, err := dstRes.ListResources("", "", "", "", 1, 100)
+		if err != nil || total != 3*round {
+			t.Fatalf("round %d: total=%d err=%v", round, total, err)
+		}
+		owners := map[string]bool{}
+		globalNames := map[string]bool{}
+		for _, r := range resources {
+			if r.OwnerPresetID == nil {
+				globalNames[r.Name] = true
+				continue
+			}
+			if r.Name != "shared" {
+				t.Fatalf("private name changed across scopes: %+v", r)
+			}
+			owners[*r.OwnerPresetID] = true
+		}
+		if len(owners) != 2*round || len(globalNames) != round || !globalNames["shared"] || (round == 2 && !globalNames["shared (1)"]) {
+			t.Fatalf("round %d: owners=%v global names=%v", round, owners, globalNames)
+		}
+	}
+}
+
 // TestImportSkipExisting 验证 skip 策略下命中已有资源时跳过
 func TestImportSkipExisting(t *testing.T) {
 	srcRes, srcGrp, srcPre, srcBase := setupDataTest(t)

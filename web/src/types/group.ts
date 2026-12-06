@@ -3,6 +3,7 @@ import type { ResourceType } from './resource'
 /** 分组接口 */
 export interface Group {
   id: string
+  folder_id?: string
   name: string
   type: ResourceType
   color: string

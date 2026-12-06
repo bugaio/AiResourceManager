@@ -5,6 +5,8 @@ import "time"
 
 // Preset 预设：跨 4 种资源类型的合集，作为独立的部署单元
 type Preset struct {
+	SortOrder   int       `json:"sort_order"`
+	FolderID    string    `json:"folder_id"` // 空字符串表示根目录
 	ID          string    `json:"id"`
 	Name        string    `json:"name"`
 	Description string    `json:"description"`
@@ -85,16 +87,17 @@ type ResourceDeleteBlockedData struct {
 // MdConfigPaths 为多条 mdconfig 目标；MdConfigPath 为单条兼容值。
 // 优先使用 MdConfigPaths。
 type PathSpec struct {
-	SkillPath      string   `json:"skill_path"`
-	MdConfigPath   string   `json:"mdconfig_path"`
-	MdConfigPaths  []string `json:"mdconfig_paths"`
-	ConfigPath     string   `json:"config_path"`
-	ConfigPaths    []string `json:"config_paths"`
-	PromptPath     string   `json:"prompt_path"`
+	SkillPath     string   `json:"skill_path"`
+	MdConfigPath  string   `json:"mdconfig_path"`
+	MdConfigPaths []string `json:"mdconfig_paths"`
+	ConfigPath    string   `json:"config_path"`
+	ConfigPaths   []string `json:"config_paths"`
+	PromptPath    string   `json:"prompt_path"`
 }
 
 // DeployPresetReq 部署 Preset 请求
 type DeployPresetReq struct {
+	ResourceIDs []string  `json:"resource_ids"`  // 显式选择时固定部署范围；nil 保持兼容全量语义
 	PathGroupID *string   `json:"path_group_id"` // 选择已有路径组
 	ManualPaths *PathSpec `json:"manual_paths"`  // 或手动填写
 	Track       bool      `json:"track"`         // 是否开启追踪

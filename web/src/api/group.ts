@@ -20,6 +20,11 @@ export function createGroup(data: { name: string; type: ResourceType }): Promise
   return request.post('/groups', data)
 }
 
+/** 深复制分组及其资源 */
+export function copyGroup(id: string, data?: { name?: string; resource_ids?: string[] }): Promise<Group> {
+  return request.post(`/groups/${id}/copy`, data)
+}
+
 /** 更新分组 */
 export function updateGroup(id: string, data: { name?: string; description?: string; sort_order?: number }): Promise<void> {
   return request.put(`/groups/${id}`, data)

@@ -153,7 +153,7 @@ function pathLabel(p: string): string {
   return p.slice(0, 20) + '…' + p.slice(-18)
 }
 
-/** 重新部署该路径组（以最新全量资源，补齐新增类型 + 应用 config/mdconfig 重新分配） */
+/** 重新部署该路径组（限定已部署范围，应用 config/mdconfig 重新分配） */
 async function handleRedeploy() {
   // 有 config/mdconfig 未选目标 → 拦截
   if (hasUnassignedConfig.value) {
@@ -165,7 +165,7 @@ async function handleRedeploy() {
     return
   }
   const msg = driftTotal.value > 0
-    ? `检测到 ${driftTotal.value} 项资源未同步（新增未部署 / 残留）。将以 Preset 最新全量资源重新部署到路径组「${props.groupName}」，确定继续？`
+    ? `检测到 ${driftTotal.value} 项资源未同步（新增未部署 / 残留）。将按该路径组已部署资源范围重新部署到「${props.groupName}」，确定继续？`
     : `将以最新内容重新部署到路径组「${props.groupName}」，确定继续？`
   try {
     await ElMessageBox.confirm(msg, '重新部署', {

@@ -4,6 +4,7 @@ package repo
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -22,9 +23,53 @@ func NewDeployRepo(db *DB) *DeployRepo {
 	return &DeployRepo{db: db}
 }
 
-// InsertDeployment 插入部署记录
-// 参数 d: 部署实体
-// 返回: 生成的 ID、错误信息
+// SetPresetDeploymentScope stores the resource snapshot for one preset deployment.
+func (r *DeployRepo) SetPresetDeploymentScope(deploymentID string, resourceIDs []string) error {
+	if len(resourceIDs) == 0 {
+		return fmt.Errorf("preset 部署范围不能为空")
+	}
+	encoded, err := json.Marshal(resourceIDs)
+	if err != nil {
+		return err
+	}
+	r.db.Lock()
+	defer r.db.Unlock()
+	_, err = r.db.Conn.Exec(`INSERT INTO preset_deployment_scope (deployment_id, resource_ids) VALUES (?, ?)
+		ON CONFLICT(deployment_id) DO UPDATE SET resource_ids = excluded.resource_ids`, deploymentID, string(encoded))
+	return err
+}
+
+// GetPresetDeploymentScope returns nil for legacy/full deployments and a slice for scoped deployments.
+func (r *DeployRepo) GetPresetDeploymentScope(deploymentID string) ([]string, error) {
+	r.db.RLock()
+	defer r.db.RUnlock()
+	var encoded string
+	err := r.db.Conn.QueryRow(`SELECT resource_ids FROM preset_deployment_scope WHERE deployment_id = ?`, deploymentID).Scan(&encoded)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	if err := json.Unmarshal([]byte(encoded), &ids); err != nil {
+		return nil, fmt.Errorf("解析 preset deployment 范围失败: %w", err)
+	}
+	if ids == nil {
+		return nil, fmt.Errorf("preset deployment 范围不能为 null")
+	}
+	return ids, nil
+}
+
+// DeletePresetDeploymentScope restores dynamic full-scope behavior for this deployment.
+func (r *DeployRepo) DeletePresetDeploymentScope(deploymentID string) error {
+	r.db.Lock()
+	defer r.db.Unlock()
+	_, err := r.db.Conn.Exec(`DELETE FROM preset_deployment_scope WHERE deployment_id = ?`, deploymentID)
+	return err
+}
+
+// InsertDeployment inserts a deployment record.
 func (r *DeployRepo) InsertDeployment(d *model.Deployment) (string, error) {
 	r.db.Lock()
 	defer r.db.Unlock()
@@ -126,6 +171,93 @@ func (r *DeployRepo) ListDeployments(page, pageSize int) ([]model.Deployment, in
 	return list, total, nil
 }
 
+// RemoveResourceFromDeployments removes target items and updates partial preset scopes atomically.
+func (r *DeployRepo) RemoveResourceFromDeployments(resourceID, targetPath string) ([]string, error) {
+	r.db.Lock()
+	defer r.db.Unlock()
+	tx, err := r.db.Conn.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT di.id, di.deployment_id FROM deployment_item di JOIN deployment d ON d.id = di.deployment_id WHERE di.resource_id = ? AND d.target_path = ?`, resourceID, targetPath)
+	if err != nil {
+		return nil, err
+	}
+	type entry struct{ itemID, deploymentID string }
+	var entries []entry
+	for rows.Next() {
+		var e entry
+		if err := rows.Scan(&e.itemID, &e.deploymentID); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		entries = append(entries, e)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	affected := map[string]bool{}
+	for _, e := range entries {
+		affected[e.deploymentID] = true
+		if _, err := tx.Exec(`DELETE FROM deployment_item WHERE id = ?`, e.itemID); err != nil {
+			return nil, err
+		}
+	}
+	var empty []string
+	for id := range affected {
+		var count int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM deployment_item WHERE deployment_id = ?`, id).Scan(&count); err != nil {
+			return nil, err
+		}
+		if count == 0 {
+			if _, err := tx.Exec(`DELETE FROM deployment WHERE id = ?`, id); err != nil {
+				return nil, err
+			}
+			empty = append(empty, id)
+			continue
+		}
+		var encoded string
+		err := tx.QueryRow(`SELECT resource_ids FROM preset_deployment_scope WHERE deployment_id = ?`, id).Scan(&encoded)
+		if err == sql.ErrNoRows {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		var ids []string
+		if err := json.Unmarshal([]byte(encoded), &ids); err != nil {
+			return nil, err
+		}
+		var remaining []string
+		for _, rid := range ids {
+			var exists int
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM deployment_item WHERE deployment_id = ? AND resource_id = ?`, id, rid).Scan(&exists); err != nil {
+				return nil, err
+			}
+			if exists > 0 {
+				remaining = append(remaining, rid)
+			}
+		}
+		if len(remaining) == 0 {
+			return nil, fmt.Errorf("partial preset deployment %s has no remaining scoped items", id)
+		}
+		updated, err := json.Marshal(remaining)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`UPDATE preset_deployment_scope SET resource_ids = ? WHERE deployment_id = ?`, string(updated), id); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return empty, nil
+}
+
 // GetDeploymentItems 获取部署的所有明细
 // 参数 deploymentID: 部署 ID
 // 返回: 明细列表、错误信息
@@ -156,7 +288,8 @@ func (r *DeployRepo) GetDeploymentItems(deploymentID string) ([]model.Deployment
 	return list, nil
 }
 
-// DeleteDeployment 删除部署记录（级联删除明细）
+// DeleteDeployment 删除部署记录及其级联明细和范围
+
 // 参数 id: 部署 ID
 // 返回: 错误信息
 func (r *DeployRepo) DeleteDeployment(id string) error {

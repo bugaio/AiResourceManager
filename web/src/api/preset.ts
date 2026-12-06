@@ -24,6 +24,11 @@ export function createPreset(data: CreatePresetReq): Promise<Preset> {
   return request.post('/presets', data)
 }
 
+/** 复制 Preset：私有资源独立复制，全局资源继续关联 */
+export function copyPreset(id: string, data?: { name?: string; resource_ids?: string[] }): Promise<Preset> {
+  return request.post(`/presets/${id}/copy`, data)
+}
+
 /** 更新 Preset */
 export function updatePreset(id: string, data: UpdatePresetReq): Promise<void> {
   return request.put(`/presets/${id}`, data)
@@ -72,7 +77,7 @@ export function listPresetResources(presetID: string): Promise<PresetResource[]>
 /** 创建 preset 私有资源（普通字段，不含文件） */
 export function createPrivateResource(
   presetID: string,
-  data: { type: ResourceType; name: string; description?: string },
+  data: { type: ResourceType; name: string; description?: string; source_resource_id?: string },
 ): Promise<Resource> {
   return request.post(`/presets/${presetID}/private-resources`, data)
 }

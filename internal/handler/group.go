@@ -3,6 +3,7 @@
 package handler
 
 import (
+	"io"
 	"strconv"
 
 	"github.com/anthropic/airesourcemanager/internal/model"
@@ -30,6 +31,7 @@ func RegisterGroupRoutes(group *gin.RouterGroup, h *GroupHandler) {
 	{
 		r.GET("", h.handleList)
 		r.POST("", h.handleCreate)
+		r.POST("/:id/copy", h.handleCopy)
 		r.PUT("/:id", h.handleUpdate)
 		r.DELETE("/:id", h.handleDelete)
 		r.POST("/:id/resources", h.handleAddResources)
@@ -69,6 +71,20 @@ func (h *GroupHandler) handleCreate(c *gin.Context) {
 		return
 	}
 
+	Success(c, group)
+}
+
+func (h *GroupHandler) handleCopy(c *gin.Context) {
+	var req model.CopyContainerReq
+	if err := c.ShouldBindJSON(&req); err != nil && err != io.EOF {
+		Error(c, model.ErrParamValidation, "参数校验失败: "+err.Error())
+		return
+	}
+	group, err := h.svc.CopyGroup(c.Param("id"), req)
+	if err != nil {
+		handleBizError(c, err)
+		return
+	}
 	Success(c, group)
 }
 
