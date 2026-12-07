@@ -215,7 +215,7 @@ func (repo *ResourceRepo) ListResources(resourceType, search, groupID, ownerPres
 	// 分页查询
 	offset := (page - 1) * pageSize
 	listQuery := listSelectCols +
-		fromClause + whereClause + " ORDER BY r.created_at DESC LIMIT ? OFFSET ?"
+		fromClause + whereClause + " ORDER BY r.created_at DESC, r.id DESC LIMIT ? OFFSET ?"
 	listArgs := append(args, pageSize, offset)
 
 	rows, err := repo.db.Conn.Query(listQuery, listArgs...)
@@ -232,10 +232,48 @@ func (repo *ResourceRepo) ListResources(resourceType, search, groupID, ownerPres
 		}
 		list = append(list, r)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	rows.Close()
 	if list == nil {
 		list = []model.Resource{}
 	}
+
 	return list, total, nil
+}
+
+// FillGroupLinks 仅删除预检按本页资源批量查询完整分组关联。
+func (repo *ResourceRepo) FillGroupLinks(list []model.Resource) error {
+	repo.db.RLock()
+	defer repo.db.RUnlock()
+	if len(list) > 0 {
+		placeholders := make([]string, len(list))
+		ids := make([]interface{}, len(list))
+		byID := make(map[string]int, len(list))
+		for i := range list {
+			list[i].GroupLinks = []model.GroupLinkInfo{}
+			placeholders[i], ids[i], byID[list[i].ID] = "?", list[i].ID, i
+		}
+		links, err := repo.db.Conn.Query(`SELECT gr.resource_id, g.id, g.name FROM group_resource gr JOIN "group" g ON g.id = gr.group_id WHERE gr.resource_id IN (`+strings.Join(placeholders, ",")+`) ORDER BY g.id`, ids...)
+		if err != nil {
+			return fmt.Errorf("查询资源分组关联失败: %w", err)
+		}
+		defer links.Close()
+		for links.Next() {
+			var resourceID string
+			var link model.GroupLinkInfo
+			if err := links.Scan(&resourceID, &link.ID, &link.Name); err != nil {
+				return err
+			}
+			i := byID[resourceID]
+			list[i].GroupLinks = append(list[i].GroupLinks, link)
+		}
+		if err := links.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // UpdateResource 更新资源名称和描述

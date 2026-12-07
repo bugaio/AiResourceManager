@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import { ElMessage } from 'element-plus'
 import type { RouteRecordRaw } from 'vue-router'
 import { useUiStore } from '@/stores/ui'
 import type { ResourceType } from '@/types/resource'
@@ -56,6 +57,11 @@ router.beforeEach((to) => {
   if (typeof t === 'string' && RESOURCE_TYPES.includes(t as ResourceType)) {
     useUiStore().setType(t as ResourceType)
   }
+})
+
+/** 成功切换页面后清理上一页提示；失败或重复导航保留原提示。 */
+router.afterEach((to, from, failure) => {
+  if (!failure && to.fullPath !== from.fullPath) ElMessage.closeAll()
 })
 
 export default router

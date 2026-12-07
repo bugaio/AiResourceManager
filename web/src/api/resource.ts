@@ -10,6 +10,8 @@ interface FetchResourcesParams {
   owner_preset_id?: string
   page: number
   page_size: number
+  /** 删除预检：完整关联查询失败时阻止返回不完整名单。 */
+  include_links?: boolean
 }
 
 /** 获取资源列表（分页） */

@@ -59,7 +59,7 @@ func (h *ResourceHandler) handleList(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
 
-	resp, err := h.svc.ListResources(resourceType, search, groupID, ownerPresetID, page, pageSize)
+	resp, err := h.svc.ListResources(resourceType, search, groupID, ownerPresetID, page, pageSize, c.Query("include_links") == "true")
 	if err != nil {
 		handleBizError(c, err)
 		return
@@ -199,11 +199,12 @@ func (h *ResourceHandler) handleUpdateContent(c *gin.Context) {
 
 // handleImportSkill 处理 skill 目录整体导入
 // multipart/form-data 字段:
-//   name        — 从源 SKILL.md frontmatter 解析的名称(必填)
-//   description — 从源 SKILL.md frontmatter 解析的描述(可选)
-//   group_id    — 关联分组 ID(可选)
-//   paths       — 文件相对路径数组(与 files 同序,逐个对应)
-//   files       — 文件数组
+//
+//	name        — 从源 SKILL.md frontmatter 解析的名称(必填)
+//	description — 从源 SKILL.md frontmatter 解析的描述(可选)
+//	group_id    — 关联分组 ID(可选)
+//	paths       — 文件相对路径数组(与 files 同序,逐个对应)
+//	files       — 文件数组
 func (h *ResourceHandler) handleImportSkill(c *gin.Context) {
 	name := c.PostForm("name")
 	description := c.PostForm("description")
@@ -267,10 +268,11 @@ func (h *ResourceHandler) handleImportEnd(c *gin.Context) {
 
 // handleImportMdConfig 处理 mdconfig 单文件导入
 // multipart/form-data 字段:
-//   name        — 从源 .md frontmatter 解析的名称(必填)
-//   description — 从源 .md frontmatter 解析的描述(可选)
-//   group_id    — 关联分组 ID(可选)
-//   file        — 源 .md 文件(单文件)
+//
+//	name        — 从源 .md frontmatter 解析的名称(必填)
+//	description — 从源 .md frontmatter 解析的描述(可选)
+//	group_id    — 关联分组 ID(可选)
+//	file        — 源 .md 文件(单文件)
 func (h *ResourceHandler) handleImportMdConfig(c *gin.Context) {
 	name := c.PostForm("name")
 	description := c.PostForm("description")

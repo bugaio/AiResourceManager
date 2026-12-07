@@ -39,16 +39,30 @@ export const usePresetStore = defineStore('preset', () => {
     }
   }
 
-  /** 加载当前 preset 的资源 */
+  let resourcesRequest = 0
+
+  /** 删除成功后同步缓存，并使删除前发出的请求失效。 */
+  function removeDeletedResources(ids: Set<string>) {
+    resourcesRequest++
+    resourcesLoading.value = false
+    currentPresetResources.value = currentPresetResources.value.filter((resource) => !ids.has(resource.id))
+  }
+
+  /** 加载当前 preset 的资源；迟到响应不能覆盖切换或删除后的状态。 */
   async function loadCurrentResources() {
-    if (!currentPresetID.value) return
+    const presetID = currentPresetID.value
+    const request = ++resourcesRequest
+    if (!presetID) return
     resourcesLoading.value = true
     try {
-      currentPresetResources.value = await presetApi.listPresetResources(currentPresetID.value)
+      const resources = await presetApi.listPresetResources(presetID)
+      if (request === resourcesRequest && presetID === currentPresetID.value) {
+        currentPresetResources.value = resources
+      }
     } catch (_e) {
-      currentPresetResources.value = []
+      // 同一 Preset 刷新失败时保留缓存；切换时 selectPreset 已清空，不能误删有效项。
     } finally {
-      resourcesLoading.value = false
+      if (request === resourcesRequest) resourcesLoading.value = false
     }
   }
 
@@ -114,6 +128,7 @@ export const usePresetStore = defineStore('preset', () => {
     fetchPresets,
     selectPreset,
     loadCurrentResources,
+    removeDeletedResources,
     createPreset,
     copyPreset,
     updatePreset,

@@ -503,6 +503,21 @@ func (s *ResourceService) GetResource(id string) (*model.Resource, error) {
 	if r == nil {
 		return nil, model.NewBizError(model.ErrResourceNotFound, "资源不存在")
 	}
+	list := []model.Resource{*r}
+	if err := s.repo.FillGroupLinks(list); err != nil {
+		return nil, model.NewBizError(model.ErrSystemDB, err.Error())
+	}
+	r = &list[0]
+	if s.presetRepo != nil {
+		links, err := s.presetRepo.ListPresetsByResourceID(id)
+		if err != nil {
+			return nil, model.NewBizError(model.ErrSystemDB, err.Error())
+		}
+		r.PresetLinks = links
+		if r.PresetLinks == nil {
+			r.PresetLinks = []model.PresetLinkInfo{}
+		}
+	}
 	return r, nil
 }
 
@@ -514,7 +529,7 @@ func (s *ResourceService) GetResource(id string) (*model.Resource, error) {
 // 参数 page: 页码
 // 参数 pageSize: 每页数量
 // 返回: 分页响应、错误信息
-func (s *ResourceService) ListResources(resourceType, search, groupID, ownerPresetID string, page, pageSize int) (*model.ResourceListResp, error) {
+func (s *ResourceService) ListResources(resourceType, search, groupID, ownerPresetID string, page, pageSize int, includeLinks ...bool) (*model.ResourceListResp, error) {
 	if page < 1 {
 		page = 1
 	}
@@ -527,15 +542,30 @@ func (s *ResourceService) ListResources(resourceType, search, groupID, ownerPres
 		return nil, model.NewBizError(model.ErrResourceFileIO, err.Error())
 	}
 
+	strictLinks := len(includeLinks) > 0 && includeLinks[0]
+	if strictLinks && len(list) > 0 && s.presetRepo == nil {
+		return nil, model.NewBizError(model.ErrSystemDB, "Preset 关联查询不可用")
+	}
+	if strictLinks {
+		if err := s.repo.FillGroupLinks(list); err != nil {
+			return nil, model.NewBizError(model.ErrSystemDB, err.Error())
+		}
+	}
+
 	// 填充 preset_links：批量查询本页资源各自被哪些 preset 关联（避免 N+1）
 	if s.presetRepo != nil && len(list) > 0 {
 		ids := make([]string, len(list))
 		for i := range list {
 			ids[i] = list[i].ID
 		}
-		if linkMap, lerr := s.presetRepo.ListPresetsByResourceIDs(ids); lerr == nil {
-			for i := range list {
-				list[i].PresetLinks = linkMap[list[i].ID]
+		linkMap, lerr := s.presetRepo.ListPresetsByResourceIDs(ids)
+		if lerr != nil && strictLinks {
+			return nil, model.NewBizError(model.ErrSystemDB, lerr.Error())
+		}
+		for i := range list {
+			list[i].PresetLinks = linkMap[list[i].ID]
+			if strictLinks && list[i].PresetLinks == nil {
+				list[i].PresetLinks = []model.PresetLinkInfo{}
 			}
 		}
 	}

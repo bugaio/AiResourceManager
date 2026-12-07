@@ -18,6 +18,7 @@ export interface Resource {
   owner_preset_id?: string | null
   /** 关联此资源的 preset 列表（list 接口附带，用于显示 🔒） */
   preset_links?: Array<{ id: string; name: string }>
+  group_links?: Array<{ id: string; name: string }>
 }
 
 /** 本地导入草稿：保留原始 File，外层确认时才上传。 */

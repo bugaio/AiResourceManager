@@ -52,19 +52,13 @@
     </template>
   </el-dialog>
 
-  <!-- 删除确认对话框 -->
-  <el-dialog v-model="showDeleteDialog" title="删除分组" width="360px">
-    <p>确定要删除分组「{{ deleteTarget?.name }}」吗？</p>
-    <template #footer>
-      <el-button @click="showDeleteDialog = false">取消</el-button>
-      <el-button type="danger" @click="confirmDelete">删除</el-button>
-    </template>
-  </el-dialog>
+  <ResourceDeleteDialog ref="deleteDialog" :type="ui.currentType" />
 </template>
 
 <script setup lang="ts">
 /** 分组列表组件 - 显示全部 + 各分组项，管理重命名/删除 */
 import { ref, watch, onMounted } from "vue";
+import ResourceDeleteDialog from '@/components/resource/ResourceDeleteDialog.vue';
 import CopyContainerDialog from '@/components/common/CopyContainerDialog.vue';
 import { ElMessage } from "element-plus";
 import { useGroupStore } from "@/stores/group";
@@ -92,8 +86,7 @@ const renameTarget = ref<Group | null>(null);
 const renameValue = ref("");
 
 // 删除确认
-const showDeleteDialog = ref(false);
-const deleteTarget = ref<Group | null>(null);
+const deleteDialog = ref<InstanceType<typeof ResourceDeleteDialog>>();
 
 const copyingGroups = ref<Set<string>>(new Set());
 
@@ -141,25 +134,9 @@ async function confirmRename() {
   showRenameDialog.value = false;
 }
 
-/** 打开删除确认 */
+/** 四种资源类型共享同一删除流程。 */
 function handleDelete(group: Group) {
-  deleteTarget.value = group;
-  showDeleteDialog.value = true;
-}
-
-/** 确认删除 */
-async function confirmDelete() {
-  if (!deleteTarget.value) return;
-  try {
-    await groupStore.deleteGroup(deleteTarget.value.id);
-    if (resourceStore.currentGroupId === deleteTarget.value.id) {
-      resourceStore.setGroupId("0");
-    }
-    ElMessage.success("分组已删除");
-  } catch (e: any) {
-    ElMessage.error(e?.message || "删除失败");
-  }
-  showDeleteDialog.value = false;
+  deleteDialog.value?.openGroup(group);
 }
 
 onMounted(() => {

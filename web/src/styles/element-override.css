@@ -1,4 +1,21 @@
-/** Element Plus 暗色模式覆盖样式 */
+/** Element Plus 全局覆盖样式 */
+
+/* 顶栏高 56px；保留 Message 自身 offset 和堆叠计算，只整体下移。 */
+.el-message {
+  margin-top: 56px;
+  max-width: calc(100vw - 24px);
+  pointer-events: none;
+}
+
+/* 普通提示不因鼠标经过而暂停计时，显式关闭按钮仍可操作。 */
+.el-message .el-message__closeBtn {
+  pointer-events: auto;
+}
+
+.el-message .el-message__content {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 
 /* 下拉菜单 */
 .dark .el-dropdown-menu {

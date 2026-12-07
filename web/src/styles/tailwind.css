@@ -2,6 +2,14 @@
 @tailwind components;
 @tailwind utilities;
 
+body { margin: 0; }
+
+.resource-delete-dialog { max-height: 90dvh; max-width: calc(100vw - 24px); display: flex; flex-direction: column; }
+.resource-delete-dialog .el-dialog__body { min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
+.resource-delete-dialog .el-dialog__header, .resource-delete-dialog .el-dialog__footer, .resource-delete-dialog .el-alert { flex-shrink: 0; }
+.resource-delete-dialog .resource-delete-list { min-height: 0; flex: 1; overflow-y: auto; overscroll-behavior: contain; }
+.resource-delete-dialog .el-checkbox__label { white-space: normal; overflow-wrap: anywhere; }
+
 /* preflight 关闭时仅重置侧栏交互按钮，不改变全站原生控件。 */
 .sidebar-button {
   appearance: none;
