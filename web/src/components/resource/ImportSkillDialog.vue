@@ -3,6 +3,7 @@ import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import type { LocalImportDraft } from '@/types/resource'
 import { ElMessage } from 'element-plus'
 import { fetchResources, importSkill, importBegin, importEnd } from '@/api/resource'
+import { addResources } from '@/api/group'
 import { parseFrontmatter } from '@/utils/frontmatter'
 
 /** Skill 导入弹窗
@@ -38,6 +39,9 @@ const props = defineProps<{
   rootDirName: string
   /** 当前所在分组 ID（'0' 或空表示"全部"，导入后不额外关联分组） */
   groupId?: string
+  groupIds?: string[]
+  groupOptions?: { id: string; name: string }[]
+  requireGroups?: boolean
   draftMode?: boolean
   existingNames?: string[]
 }>()
@@ -56,6 +60,10 @@ const dialogVisible = computed({
 const loading = ref(false)
 const importing = ref(false)
 const items = ref<ImportItem[]>([])
+const selectedGroupIds = ref<string[]>([])
+watch(() => [props.visible, props.groupIds], () => {
+  selectedGroupIds.value = [...(props.groupIds || (props.groupId ? [props.groupId] : []))]
+}, { immediate: true })
 
 let scanSeq = 0
 onBeforeUnmount(() => { scanSeq++ })
@@ -158,6 +166,10 @@ function handleSelectAll(val: any) {
 
 async function handleImport() {
   if (loading.value || importing.value || checkedItems.value.length === 0) return
+  if (props.requireGroups && selectedGroupIds.value.length === 0) {
+    ElMessage.warning('请至少选择一个分组')
+    return
+  }
   if (props.draftMode) {
     emit('select', checkedItems.value.map(item => ({
       type: 'skill', name: item.name, description: item.description, files: item.files, relPaths: item.relPaths,
@@ -179,6 +191,10 @@ async function handleImport() {
           files: item.files,
           relPaths: item.relPaths,
           groupId: props.groupId && props.groupId !== '0' ? props.groupId : undefined,
+        }).then(async (created) => {
+          if (!props.groupId || props.groupId === '0') {
+            for (const groupId of selectedGroupIds.value) await addResources(groupId, [created.id])
+          }
         })
         ok++
       } catch (e: any) {
@@ -229,6 +245,12 @@ async function handleImport() {
       未找到包含 SKILL.md 的直接子文件夹
     </div>
     <template v-else>
+      <div v-if="groupOptions?.length" class="mb-3 p-2 border border-gray-200 dark:border-gray-700 rounded">
+        <div class="text-xs text-gray-500 mb-1">导入到分组（可多选）<span v-if="requireGroups" class="text-red-500"> *</span></div>
+        <el-checkbox-group v-model="selectedGroupIds" class="flex flex-wrap gap-x-3 gap-y-1">
+          <el-checkbox v-for="group in groupOptions" :key="group.id" :label="group.id">{{ group.name }}</el-checkbox>
+        </el-checkbox-group>
+      </div>
       <div class="flex items-center gap-3 pb-2 border-b border-gray-200 dark:border-gray-700">
         <el-checkbox
           :model-value="isAllSelected"

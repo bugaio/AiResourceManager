@@ -3,6 +3,7 @@
 import { ref, computed, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { fetchResources, importBegin, importEnd } from '@/api/resource'
+import { fetchGroups } from '@/api/group'
 import {
   linkResources,
   listPresetResources,
@@ -60,6 +61,14 @@ const searchInputs = ref<Record<ResourceType, string>>({
 const globalLists = ref<Record<ResourceType, Resource[]>>({
   skill: [], mdconfig: [], config: [], prompt: [],
 })
+/** 选中实体独立缓存，不受当前搜索结果影响 */
+const selectedGlobalById = ref<Record<ResourceType, Map<string, Resource>>>({
+  skill: new Map(), mdconfig: new Map(), config: new Map(), prompt: new Map(),
+})
+const groupsByType = ref<Record<ResourceType, { id: string; name: string }[]>>({
+  skill: [], mdconfig: [], config: [], prompt: [],
+})
+const collapsedGroups = ref<Set<string>>(new Set())
 const loading = ref(false)
 /** 按类型已勾选的全局资源 ID */
 const checkedGlobalIds = ref<Record<ResourceType, Set<string>>>({
@@ -108,13 +117,28 @@ async function loadGlobal() {
   const type = currentType.value
   loading.value = true
   try {
-    const resp = await fetchResources({
-      type,
-      page: 1,
-      page_size: 1000,
-      search: searchInputs.value[type].trim() || undefined,
-    })
-    if (seq === globalRequestSeq && session === sessionSeq) globalLists.value[type] = resp.list || []
+    const search = searchInputs.value[type].trim() || undefined
+    const first = await fetchResources({ type, page: 1, page_size: 100, search, include_links: true })
+    const resources = [...(first.list || [])]
+    for (let page = 2; resources.length < first.total; page++) {
+      const next = await fetchResources({ type, page, page_size: 100, search, include_links: true })
+      resources.push(...(next.list || []))
+      if (!next.list?.length) break
+    }
+    const groupsFirst = await fetchGroups({ type, page: 1, page_size: 100 })
+    const groups = [...(groupsFirst.list || [])]
+    for (let page = 2; groups.length < groupsFirst.total; page++) {
+      const next = await fetchGroups({ type, page, page_size: 100 })
+      groups.push(...(next.list || []))
+      if (!next.list?.length) break
+    }
+    if (seq === globalRequestSeq && session === sessionSeq) {
+      globalLists.value[type] = resources
+      groupsByType.value[type] = groups.map(({ id, name }) => ({ id, name }))
+      for (const r of resources) {
+        if (checkedGlobalIds.value[type].has(r.id)) selectedGlobalById.value[type].set(r.id, r)
+      }
+    }
   } catch (e: any) {
     if (seq !== globalRequestSeq || session !== sessionSeq) return
     ElMessage.error(e?.message || '加载失败')
@@ -146,6 +170,8 @@ function resetSession() {
   for (const t of ALL_TYPES) {
     globalLists.value[t] = []
     checkedGlobalIds.value[t] = new Set()
+    selectedGlobalById.value[t] = new Map()
+    groupsByType.value[t] = []
   }
   draftPrivates.value = []
   checkedDraftIds.value = new Set()
@@ -184,7 +210,10 @@ const draftPrivatesOfCurrentType = computed(() =>
 
 /** 当前 type 下 preset 已有的资源（含私有 + 关联，回显 + 禁选） */
 const existingOfCurrentType = computed(() =>
-  existingResources.value.filter((r) => r.type === currentType.value),
+  existingResources.value.filter((r) => r.type === currentType.value && !r.owner_preset_id),
+)
+const visibleExistingResources = computed(() =>
+  existingResources.value.filter((r) => !r.owner_preset_id),
 )
 
 /** 全局列表里需要剔除的 ID（已在 preset 的资源会单独在置顶区显示，避免重复） */
@@ -198,15 +227,39 @@ const existingIdsOfCurrentType = computed(() => {
 const globalListVisible = computed(() =>
   globalLists.value[currentType.value].filter((r) => !existingIdsOfCurrentType.value.has(r.id)),
 )
+const resourceGroupTree = computed(() => {
+  const type = currentType.value
+  const groups = groupsByType.value[type]
+  const resources = globalLists.value[type].filter(r => !existingResourceIds.value.has(r.id))
+  return [
+    ...groups.map(group => ({
+      ...group,
+      resources: resources.filter(r => r.group_links?.some(link => link.id === group.id)),
+    })).filter(group => group.resources.length > 0),
+    { id: '__ungrouped__', name: '未分组', resources: resources.filter(r => !r.group_links?.length) },
+  ].filter(group => group.resources.length > 0)
+})
+function toggleGroupExpand(groupID: string) {
+  const next = new Set(collapsedGroups.value)
+  if (next.has(groupID)) next.delete(groupID)
+  else next.add(groupID)
+  collapsedGroups.value = next
+}
 
 /** 切换当前 type 下某个全局资源的选中（已在 preset 中的资源禁止操作） */
 function toggleGlobal(r: Resource) {
   if (existingResourceIds.value.has(r.id)) return
-  const ids = checkedGlobalIds.value[currentType.value]
+  const type = currentType.value
+  const ids = checkedGlobalIds.value[type]
   const next = new Set(ids)
-  if (next.has(r.id)) next.delete(r.id)
-  else next.add(r.id)
-  checkedGlobalIds.value[currentType.value] = next
+  if (next.has(r.id)) {
+    next.delete(r.id)
+    selectedGlobalById.value[type].delete(r.id)
+  } else {
+    next.add(r.id)
+    selectedGlobalById.value[type].set(r.id, r)
+  }
+  checkedGlobalIds.value[type] = next
 }
 
 /** 从右侧移除已选全局（仅本次新选的才能移除） */
@@ -218,6 +271,7 @@ function removeGlobal(id: string) {
       const next = new Set(ids)
       next.delete(id)
       checkedGlobalIds.value[t] = next
+      selectedGlobalById.value[t].delete(id)
       return
     }
   }
@@ -248,7 +302,7 @@ const selectedGlobalResources = computed(() => {
   for (const t of ALL_TYPES) {
     const ids = checkedGlobalIds.value[t]
     if (ids.size === 0) continue
-    for (const r of globalLists.value[t]) {
+    for (const r of selectedGlobalById.value[t].values()) {
       if (ids.has(r.id) && !existing.has(r.id)) out.push(r)
     }
   }
@@ -475,29 +529,22 @@ async function handleConfirm() {
             >
               没有可选资源
             </div>
-            <!-- 可选的全局资源（排除已在 preset 的，避免与上方重复） -->
-            <div
-              v-for="r in globalListVisible"
-              :key="r.id"
-              class="flex items-center gap-2 px-2 py-1.5 rounded transition-colors hover:bg-gray-50 dark:hover:bg-gray-800/50 cursor-pointer"
-              @click="toggleGlobal(r)"
-            >
-              <el-checkbox
-                :model-value="checkedGlobalIds[currentType].has(r.id)"
-                @click.stop
-                @change="toggleGlobal(r)"
-              />
-              <div class="flex-1 min-w-0">
-                <div class="text-sm text-gray-800 dark:text-gray-100 truncate flex items-center gap-1">
-                  {{ r.name }}
-                  <span class="text-[10px] px-1 rounded bg-gray-200 dark:bg-gray-700 text-gray-500 dark:text-gray-400 shrink-0">全局</span>
+            <!-- 所有类型按分组展示；搜索时只保留有匹配资源的分组 -->
+            <section v-for="group in resourceGroupTree" :key="`${currentType}-${group.id}`" class="mb-1">
+              <button class="w-full flex items-center gap-1 px-2 py-1 text-xs font-medium text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-800/50" @click="toggleGroupExpand(`${currentType}-${group.id}`)">
+                <span class="transition-transform" :class="{ '-rotate-90': collapsedGroups.has(`${currentType}-${group.id}`) }">▾</span>
+                <span>{{ group.name }}</span><span class="text-gray-400">({{ group.resources.length }})</span>
+              </button>
+              <div v-if="!collapsedGroups.has(`${currentType}-${group.id}`)">
+                <div v-for="r in group.resources" :key="r.id" class="flex items-center gap-2 px-2 py-1.5 rounded transition-colors hover:bg-gray-50 dark:hover:bg-gray-800/50 cursor-pointer" @click="toggleGlobal(r)">
+                  <el-checkbox :model-value="checkedGlobalIds[currentType].has(r.id)" @click.stop @change="toggleGlobal(r)" />
+                  <div class="flex-1 min-w-0">
+                    <div class="text-sm text-gray-800 dark:text-gray-100 truncate">{{ r.name }}</div>
+                    <div v-if="r.description" class="text-xs text-gray-400 truncate">{{ r.description }}</div>
+                  </div>
                 </div>
-                <div
-                  v-if="r.description"
-                  class="text-xs text-gray-400 truncate"
-                >{{ r.description }}</div>
               </div>
-            </div>
+            </section>
           </template>
         </div>
         <!-- 底部：新增私有 → 弹出独立对话框 -->
@@ -516,17 +563,17 @@ async function handleConfirm() {
           已选 ({{ totalSelected }})
         </div>
         <div class="flex-1 overflow-y-auto px-2 py-1 space-y-1">
-          <div v-if="totalSelected === 0 && existingResources.length === 0" class="text-center text-xs text-gray-400 py-6">
+          <div v-if="totalSelected === 0 && visibleExistingResources.length === 0" class="text-center text-xs text-gray-400 py-6">
             尚未选择
           </div>
 
           <!-- 已在 Preset 中的资源（回显，不可操作） -->
-          <div v-if="existingResources.length > 0" class="mb-2">
+          <div v-if="visibleExistingResources.length > 0" class="mb-2">
             <div class="text-[10px] uppercase tracking-wider text-gray-400 dark:text-gray-500 px-1 py-1">
-              已在 Preset 中 ({{ existingResources.length }})
+              已在 Preset 中 ({{ visibleExistingResources.length }})
             </div>
             <div
-              v-for="r in existingResources"
+              v-for="r in visibleExistingResources"
               :key="'e-' + r.id"
               class="flex items-center gap-2 px-2 py-1 rounded bg-gray-100/60 dark:bg-gray-800/40 opacity-70"
             >

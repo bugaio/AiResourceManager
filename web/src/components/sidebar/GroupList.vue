@@ -4,11 +4,11 @@
     <div
       class="flex items-center px-3 py-2 rounded-md cursor-pointer text-sm transition-colors"
       :class="
-        resourceStore.currentGroupId === '0'
+        resourceStore.currentGroupId === '0' && !ui.selectedFolder(ui.currentType)
           ? 'bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300'
           : 'text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800'
       "
-      @click="resourceStore.setGroupId('0')"
+      @click="ui.setSelectedFolder(ui.currentType, ''); resourceStore.setFolderGroupIds([], undefined, false)"
     >
       全部
       <span
@@ -18,13 +18,13 @@
     </div>
 
     <!-- 分组列表 -->
-    <FolderList ref="folderList" :type="ui.currentType" :items="groupStore.groups" @changed="handleFolderChange">
+    <FolderList ref="folderList" :type="ui.currentType" :items="groupStore.groups" @changed="handleFolderChange" @select-folder="handleFolderSelect">
       <template #default="{ item: group }">
         <GroupItem
           :group="group"
           :is-active="resourceStore.currentGroupId === group.id"
           :copying="copyingGroups.has(group.id)"
-          @click="resourceStore.setGroupId(group.id)"
+          @click="ui.setSelectedFolder(ui.currentType, ''); resourceStore.setGroupId(group.id)"
           @rename="handleRename"
           @copy="handleCopy"
           @move="folderList?.openMove(group)"
@@ -57,7 +57,7 @@
 
 <script setup lang="ts">
 /** 分组列表组件 - 显示全部 + 各分组项，管理重命名/删除 */
-import { ref, watch, onMounted } from "vue";
+import { ref, watch, onMounted, computed } from "vue";
 import ResourceDeleteDialog from '@/components/resource/ResourceDeleteDialog.vue';
 import CopyContainerDialog from '@/components/common/CopyContainerDialog.vue';
 import { ElMessage } from "element-plus";
@@ -73,6 +73,20 @@ const groupStore = useGroupStore();
 const resourceStore = useResourceStore();
 const ui = useUiStore();
 const folderList = ref<{ openCreate(): void; openMove(group: Group): void }>();
+const visibleGroups = computed(() => {
+  const folderId = ui.selectedFolder(ui.currentType)
+  return folderId ? groupStore.groups.filter((group) => group.folder_id === folderId) : groupStore.groups
+})
+function handleFolderSelect(folder: { id: string }) {
+  ui.setSelectedFolder(ui.currentType, folder.id)
+  resourceStore.setFolderGroupIds(visibleGroups.value.filter((group) => group.folder_id === folder.id).map((group) => group.id), undefined, true)
+}
+async function restoreSelectedFolder() {
+  const folderId = ui.selectedFolder(ui.currentType)
+  if (!folderId) return
+  await groupStore.fetchGroups()
+  resourceStore.setFolderGroupIds(groupStore.groups.filter((group) => group.folder_id === folderId).map((group) => group.id), undefined, true)
+}
 defineExpose({ createFolder: () => folderList.value?.openCreate() });
 async function handleFolderChange() {
   await groupStore.fetchGroups();
@@ -92,7 +106,7 @@ const copyingGroups = ref<Set<string>>(new Set());
 
 const showCopyDialog = ref(false);
 const copyTarget = ref<Group | null>(null);
-watch(() => ui.currentType, () => { showCopyDialog.value = false; copyTarget.value = null; });
+watch(() => ui.currentType, () => { showCopyDialog.value = false; copyTarget.value = null; restoreSelectedFolder() });
 function handleCopy(group: Group) {
   if (copyingGroups.value.has(group.id)) return;
   copyTarget.value = group;

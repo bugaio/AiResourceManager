@@ -18,6 +18,10 @@ interface TypeState {
   ungroupedOnly: boolean
   /** 仅在「全部」分组下生效：按选中的分组 ID 过滤（空=不过滤，显示全部） */
   filterGroupIds: string[]
+  /** 当前文件夹包含的分组 ID；文件夹视图下限制筛选范围 */
+  folderGroupIds: string[]
+  /** 是否处于文件夹范围；空文件夹也必须保持范围过滤 */
+  folderScopeActive: boolean
 }
 
 const ALL_TYPES: ResourceType[] = ['skill', 'mdconfig', 'config', 'prompt']
@@ -35,6 +39,8 @@ function emptyState(): TypeState {
     currentGroupId: '0',
     ungroupedOnly: false,
     filterGroupIds: [],
+    folderGroupIds: [],
+    folderScopeActive: false,
   }
 }
 
@@ -88,6 +94,9 @@ export const useResourceStore = defineStore('resource', () => {
           groupParam = GROUP_UNGROUPED
         } else if (s.filterGroupIds.length > 0) {
           groupParam = s.filterGroupIds.join(',')
+        } else if (s.folderScopeActive) {
+          // 后端空 group_id 表示不筛选；空文件夹必须使用不会命中的哨兵值。
+          groupParam = s.folderGroupIds.length > 0 ? s.folderGroupIds.join(',') : '__folder_empty__'
         } else {
           groupParam = undefined
         }
@@ -157,6 +166,20 @@ export const useResourceStore = defineStore('resource', () => {
     useSelectionStore().clearForType(t)
   }
 
+  /** 设置当前文件夹范围；文件夹视图等同于该范围内的「全部」。 */
+  function setFolderGroupIds(ids: string[], type?: ResourceType, active = ids.length > 0) {
+    const t = type ?? ui.currentType
+    const s = states.value[t]
+    s.folderGroupIds = ids
+    s.folderScopeActive = active
+    s.currentGroupId = '0'
+    s.filterGroupIds = []
+    s.ungroupedOnly = false
+    s.page = 1
+    fetchResources(t)
+    useSelectionStore().clearForType(t)
+  }
+
   /** 设置「全部」下的分组筛选(多选;传空数组=不过滤) */
   function setFilterGroupIds(ids: string[], type?: ResourceType) {
     const t = type ?? ui.currentType
@@ -201,6 +224,7 @@ export const useResourceStore = defineStore('resource', () => {
     setGroupId,
     setUngroupedOnly,
     setFilterGroupIds,
+    setFolderGroupIds,
     removeResourceLocally,
   }
 })

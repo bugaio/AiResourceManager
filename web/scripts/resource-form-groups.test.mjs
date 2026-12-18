@@ -223,6 +223,6 @@ test('edit mode updates only, and all module panels pass their own type and grou
   const panel = source('../src/components/resource/ResourcePanel.vue')
   assert.match(panel, /:type="props.type"\s+:current-group-id="state.currentGroupId"/)
   const component = source('../src/components/resource/ResourceForm.vue')
-  assert.match(component, /v-if="mode === 'create'" label="分组/)
+  assert.match(component, /v-if="mode === 'create'" :label="folderScopeActive \? '导入到分组（可多选）' : '分组（可选）'"/)
   assert.match(component, /<GroupSelect\s+v-if="visible"/)
 })

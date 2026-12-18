@@ -51,6 +51,8 @@ export const useUiStore = defineStore('ui', () => {
   const sidebarWidth = ref<number>(getStoredSidebarWidth())
   // 缺省空集合：新文件夹一律折叠，仅点击时修改持久化状态。
   const expandedFolderIDs = ref(getStoredFolderExpansions())
+  // 当前资源类型选中的文件夹；空字符串表示根目录/全部。
+  const selectedFolderIDs = ref<Record<string, string>>({})
   function isFolderExpanded(type: string, id: string): boolean {
     return expandedFolderIDs.value[type]?.includes(id) ?? false
   }
@@ -59,6 +61,8 @@ export const useUiStore = defineStore('ui', () => {
     expandedFolderIDs.value[type] = ids.includes(id) ? ids.filter((item) => item !== id) : [...ids, id]
     try { localStorage.setItem('expandedFolderIDs', JSON.stringify(expandedFolderIDs.value)) } catch { /* 无法持久化时保留本次会话状态 */ }
   }
+  function selectedFolder(type: string): string { return selectedFolderIDs.value[type] || '' }
+  function setSelectedFolder(type: string, id: string) { selectedFolderIDs.value[type] = id }
 
   /** 设置资源类型 */
   function setType(type: ResourceType) {
@@ -102,6 +106,8 @@ export const useUiStore = defineStore('ui', () => {
     sidebarWidth,
     isFolderExpanded,
     toggleFolder,
+    selectedFolder,
+    setSelectedFolder,
     setType,
     setViewMode,
     toggleTheme,

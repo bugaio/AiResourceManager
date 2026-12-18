@@ -71,19 +71,24 @@ const importFiles = ref<File[]>([])
 const importRootName = ref('')
 
 const canImport = computed(() => props.type === 'skill' || props.type === 'mdconfig')
+const importGroupIds = computed(() => state.value.currentGroupId !== '0' ? [state.value.currentGroupId] : state.value.folderGroupIds)
+const importRequiresGroups = computed(() => state.value.folderScopeActive && state.value.currentGroupId === '0')
 
 // 筛选分组下拉（仅「全部」下可用）
 const filterPopoverVisible = ref(false)
 const filterGroupIds = computed(() => state.value.filterGroupIds)
+const scopedGroups = computed(() => state.value.folderScopeActive
+  ? groupStore.groups.filter((g) => state.value.folderGroupIds.includes(g.id))
+  : groupStore.groups)
 
 /** 是否已勾选全部分组 */
 const isAllGroupsChecked = computed(() =>
-  groupStore.groups.length > 0 && filterGroupIds.value.length === groupStore.groups.length
+  scopedGroups.value.length > 0 && filterGroupIds.value.length === scopedGroups.value.length
 )
 /** 半选态 */
 const isGroupsIndeterminate = computed(() => {
   const n = filterGroupIds.value.length
-  return n > 0 && n < groupStore.groups.length
+  return n > 0 && n < scopedGroups.value.length
 })
 
 /** 单个分组勾选切换 */
@@ -97,7 +102,7 @@ function handleToggleGroup(id: string, checked: boolean) {
 /** 全选 / 取消全选 */
 function handleToggleAllGroups(val: any) {
   if (val) {
-    resourceStore.setFilterGroupIds(groupStore.groups.map((g) => g.id), props.type)
+    resourceStore.setFilterGroupIds(scopedGroups.value.map((g) => g.id), props.type)
   } else {
     resourceStore.setFilterGroupIds([], props.type)
   }
@@ -285,7 +290,7 @@ onActivated(() => resourceStore.fetchResources(props.type))
           >全选</el-checkbox
         >
         <el-checkbox
-          v-if="state.currentGroupId === '0'"
+          v-if="state.currentGroupId === '0' && !state.folderScopeActive"
           :model-value="state.ungroupedOnly"
           class="ml-1"
           @change="handleUngroupedChange"
@@ -309,7 +314,7 @@ onActivated(() => resourceStore.fetchResources(props.type))
               <el-checkbox
                 :model-value="isAllGroupsChecked"
                 :indeterminate="isGroupsIndeterminate"
-                :disabled="groupStore.groups.length === 0"
+                :disabled="scopedGroups.length === 0"
                 @change="handleToggleAllGroups"
               >全选</el-checkbox>
               <button
@@ -320,7 +325,7 @@ onActivated(() => resourceStore.fetchResources(props.type))
             </div>
             <div class="max-h-60 overflow-y-auto flex flex-col gap-0.5">
               <el-checkbox
-                v-for="g in groupStore.groups"
+                v-for="g in scopedGroups"
                 :key="g.id"
                 :model-value="filterGroupIds.includes(g.id)"
                 @change="(val: any) => handleToggleGroup(g.id, !!val)"
@@ -334,7 +339,7 @@ onActivated(() => resourceStore.fetchResources(props.type))
                   <span class="truncate">{{ g.name }}</span>
                 </span>
               </el-checkbox>
-              <p v-if="groupStore.groups.length === 0" class="text-xs text-gray-400 py-2 text-center">
+              <p v-if="scopedGroups.length === 0" class="text-xs text-gray-400 py-2 text-center">
                 暂无分组
               </p>
             </div>
@@ -438,6 +443,8 @@ onActivated(() => resourceStore.fetchResources(props.type))
       :mode="formMode"
       :type="props.type"
       :current-group-id="state.currentGroupId"
+      :folder-group-ids="state.folderGroupIds"
+      :folder-scope-active="state.folderScopeActive"
       :resource="formResource"
       @success="handleRefresh"
     />
@@ -463,6 +470,9 @@ onActivated(() => resourceStore.fetchResources(props.type))
       :files="importFiles"
       :root-dir-name="importRootName"
       :group-id="state.currentGroupId"
+      :group-ids="importGroupIds"
+      :group-options="scopedGroups"
+      :require-groups="importRequiresGroups"
       @success="handleImportSuccess"
     />
 
@@ -473,6 +483,9 @@ onActivated(() => resourceStore.fetchResources(props.type))
       :files="importFiles"
       :root-dir-name="importRootName"
       :group-id="state.currentGroupId"
+      :group-ids="importGroupIds"
+      :group-options="scopedGroups"
+      :require-groups="importRequiresGroups"
       @success="handleImportSuccess"
     />
 

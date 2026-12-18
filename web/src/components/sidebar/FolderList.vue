@@ -6,7 +6,7 @@ import type { FolderType, GroupFolder, FolderOrderItem } from '@/api/groupFolder
 import { useUiStore } from '@/stores/ui'
 
 const props = defineProps<{ type: FolderType; items: T[] }>()
-const emit = defineEmits<{ changed: [] }>()
+const emit = defineEmits<{ changed: []; selectFolder: [folder: GroupFolder] }>()
 const ui = useUiStore()
 const folders = ref<GroupFolder[]>([])
 const folderIDs = computed(() => new Set(folders.value.map((folder) => folder.id)))
@@ -210,17 +210,22 @@ defineExpose({ openCreate, openMove })
 <template>
   <div class="sidebar-sort-list" :aria-busy="sorting">
     <div v-for="entry in rootEntries" :key="`${entry.kind}:${entry.id}`" class="folder-section">
-      <div data-sort-row class="sidebar-sort-row flex items-center rounded-md text-sm text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800"
-        :class="{ 'sort-before': dropLine === `${entryKey('', entry)}:before`, 'sort-after': dropLine === `${entryKey('', entry)}:after`, 'sort-dragging': dragged?.parent === '' && dragged?.id === entry.id && dragged?.kind === entry.kind }"
+      <div data-sort-row class="sidebar-sort-row flex items-center rounded-md text-sm"
+        :class="[
+          entry.folder && ui.selectedFolder(type) === entry.id
+            ? 'bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-300'
+            : 'text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-800',
+          { 'sort-before': dropLine === `${entryKey('', entry)}:before`, 'sort-after': dropLine === `${entryKey('', entry)}:after`, 'sort-dragging': dragged?.parent === '' && dragged?.id === entry.id && dragged?.kind === entry.kind },
+        ]"
         @dragover.stop="allowDrop($event, '', entry)" @drop.stop="dropEntry($event, '', entry)">
         <button class="sidebar-button sort-handle" :draggable="!sorting" :disabled="sorting" :aria-label="`排序${entry.item?.name || entry.folder?.name}`" title="拖动排序，或用上下方向键调整" @click.stop @keydown.stop="keyboardMove($event, '', entry)" @dragstart.stop="startDrag($event, '', entry)" @dragend.stop="clearDrag">⠿</button>
         <div v-if="entry.item" class="flex-1 min-w-0"><slot :item="entry.item" /></div>
         <template v-else-if="entry.folder">
-          <button class="sidebar-button flex items-center gap-1.5 min-w-0 flex-1 py-2 text-left" :aria-expanded="ui.isFolderExpanded(type, entry.id)" @click="ui.toggleFolder(type, entry.id)">
-            <span aria-hidden="true" class="text-gray-400">{{ ui.isFolderExpanded(type, entry.id) ? '▾' : '▸' }}</span>
+          <button class="sidebar-button flex items-center gap-1.5 min-w-0 flex-1 py-2 text-left" :aria-current="ui.selectedFolder(type) === entry.id ? 'true' : undefined" @click="emit('selectFolder', entry.folder)">
             <svg aria-hidden="true" class="w-4 h-4 shrink-0 text-amber-500" viewBox="0 0 20 20" fill="currentColor"><path d="M2 5a2 2 0 012-2h4l2 2h6a2 2 0 012 2v8a2 2 0 01-2 2H4a2 2 0 01-2-2V5z" /></svg>
             <span class="truncate">{{ entry.folder.name }}</span>
           </button>
+          <button class="sidebar-button folder-toggle" :aria-label="`${ui.isFolderExpanded(type, entry.id) ? '收起' : '展开'}${entry.folder.name}文件夹`" :aria-expanded="ui.isFolderExpanded(type, entry.id)" @click.stop="ui.toggleFolder(type, entry.id)">{{ ui.isFolderExpanded(type, entry.id) ? '▾' : '▸' }}</button>
           <el-dropdown trigger="click" placement="bottom-end" @command="(command: string) => handleCommand(command, entry.folder!)">
             <button class="sidebar-button folder-menu" :aria-label="`${entry.folder.name}文件夹菜单`" @click.stop>···</button>
             <template #dropdown><el-dropdown-menu>
@@ -268,6 +273,7 @@ defineExpose({ openCreate, openMove })
 .sort-handle { width: 18px; padding: 6px 0; flex: 0 0 18px; color: #9ca3af; cursor: grab; line-height: 1; }
 .sort-handle:active { cursor: grabbing; }
 .folder-menu { width: 28px; padding: 6px 0; color: #9ca3af; }
+.folder-toggle { width: 32px; height: 32px; flex: 0 0 32px; color: #6b7280; font-size: 16px; }
 .sort-before::before, .sort-after::after { content: ''; position: absolute; height: 2px; left: 0; right: 0; background: #3b82f6; pointer-events: none; z-index: 1; }
 .sort-before::before { top: 0; }
 .sort-after::after { bottom: 0; }

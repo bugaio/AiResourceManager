@@ -15,6 +15,8 @@ const props = defineProps<{
   mode: 'create' | 'edit'
   type: ResourceType
   currentGroupId: string
+  folderGroupIds?: string[]
+  folderScopeActive?: boolean
   resource?: Resource
 }>()
 
@@ -85,6 +87,10 @@ async function handleSubmit() {
     const valid = await formRef.value.validate().catch(() => false)
     if (!valid) return
     if (props.mode === 'create') {
+      if (props.folderScopeActive && !form.groupIds.some((id) => props.folderGroupIds?.includes(id))) {
+        ElMessage.warning('请至少选择一个当前文件夹内的分组')
+        return
+      }
       const data = { name: form.name, description: form.description || undefined }
       if (!createdResource.value) {
         createdResource.value = await createResource({ type: formType.value, ...data })
@@ -171,13 +177,17 @@ function handleClose() {
       </el-form-item>
 
       <!-- 分组选择（仅创建时展示） -->
-      <el-form-item v-if="mode === 'create'" label="分组（可选）">
+      <el-form-item v-if="mode === 'create'" :label="folderScopeActive ? '导入到分组（可多选）' : '分组（可选）'">
+        <template #label="{ label }">
+          <span>{{ label }}<span v-if="folderScopeActive" class="ml-1 text-red-500" aria-hidden="true">*</span></span>
+        </template>
         <GroupSelect
           v-if="visible"
           v-model="form.groupIds"
           :type="formType"
           :drafts="draftGroups"
           :locked-group-id="lockedGroupId"
+          :allowed-group-ids="folderScopeActive ? folderGroupIds : undefined"
           :disabled="submitting"
           @create="addDraftGroup"
         />

@@ -9,6 +9,7 @@ const props = defineProps<{
   type: ResourceType
   drafts: { id: string; name: string }[]
   lockedGroupId: string
+  allowedGroupIds?: string[]
   disabled?: boolean
 }>()
 
@@ -19,7 +20,7 @@ const emit = defineEmits<{
 
 const groupStore = useGroupStore()
 const groups = computed(() => [
-  ...groupStore.groups.filter((group) => group.type === props.type),
+  ...groupStore.groups.filter((group) => group.type === props.type && (props.allowedGroupIds === undefined || props.allowedGroupIds.includes(group.id))),
   ...props.drafts,
 ])
 
